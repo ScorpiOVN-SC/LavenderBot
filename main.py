@@ -641,9 +641,21 @@ async def approve_application(bot:Bot,target:int,admin_id:int)->tuple[bool,str|N
     else:
         try: await bot.send_message(target,'Ваша заявка одобрена. Администрация сообщит ссылку отдельно.')
         except Exception: pass
+    await send_approved_to_group(bot,target,admin_id)
     await maybe_send_join_topic_notice(bot,target)
     await refresh_admin_pending_notice(bot)
     return True,rcon_msg
+
+async def send_approved_to_group(bot:Bot,target:int,admin_id:int):
+    if not APPROVED_GROUP_ID: return
+    r=app_row(target)
+    if not r: return
+    answers=json.loads(r['answers'] or '{}')
+    lines=[f'Пользователь: {user_mention(target)}',f'ID: <code>{target}</code>',f'Одобрил: {user_mention(admin_id,admin_label(admin_id))}',f'Время: {datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")}']
+    for key,_,display in questions(): lines.append(esc(display.replace('{answer}',str(answers.get(key,'Не заполнено')))))
+    try: await bot.send_message(APPROVED_GROUP_ID,strip_emoji('\n\n'.join(lines)),message_thread_id=APPROVED_TOPIC_ID or None,parse_mode=ParseMode.HTML,disable_notification=True)
+    except Exception: log.exception('approved group notification failed')
+
 
 def _chat_member_is_present(member)->bool:
     status=getattr(member,'status',None)
