@@ -4,6 +4,15 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
+# Load the deployment configuration before importing project modules.
+# db.py reads LAVENDER_DATA_DIR / LAVENDER_DB_PATH at import time.
+try:
+    from dotenv import load_dotenv
+    ENV_FILE = Path('/data/.env')
+    load_dotenv(dotenv_path=ENV_FILE, override=True)
+except ImportError:
+    ENV_FILE = Path('/data/.env')
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from aiogram import Bot, Dispatcher, F
@@ -23,13 +32,12 @@ from spam import check_spam
 from validation import validate_answer, validate_application_answers
 import navigation, screens, rcon
 
-try:
-    from dotenv import load_dotenv
-    load_dotenv(dotenv_path=Path('/data/.env'))
-except ImportError:
-    pass
-
 TOKEN=os.getenv('API_TOKEN','').strip()
+JOIN_NOTICE_TOPIC_ID_RAW=os.getenv('JOIN_NOTICE_TOPIC_ID','').strip()
+try:
+    JOIN_NOTICE_TOPIC_ID=int(JOIN_NOTICE_TOPIC_ID_RAW) if JOIN_NOTICE_TOPIC_ID_RAW else None
+except ValueError:
+    JOIN_NOTICE_TOPIC_ID=None
 MAIN_ADMINS={int(x) for x in os.getenv('MAIN_ADMINS','5479947797,1301864145').split(',') if x.strip().isdigit()}
 APPROVED_GROUP_ID=int(os.getenv('APPROVED_GROUP_ID','-1003953845640'))
 APPROVED_TOPIC_ID=int(os.getenv('APPROVED_TOPIC_ID','122708'))
@@ -39,6 +47,14 @@ auth.MAIN_ADMINS=MAIN_ADMINS
 db.MAIN_ADMINS=sorted(MAIN_ADMINS)
 logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO'),format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 log=logging.getLogger('lavender')
+if not ENV_FILE.is_file():
+    log.warning('Environment file not found: %s', ENV_FILE)
+elif not JOIN_NOTICE_TOPIC_ID_RAW:
+    log.warning('JOIN_NOTICE_TOPIC_ID is empty in %s', ENV_FILE)
+elif JOIN_NOTICE_TOPIC_ID is None or JOIN_NOTICE_TOPIC_ID <= 0:
+    log.warning('JOIN_NOTICE_TOPIC_ID must be a positive integer in %s', ENV_FILE)
+else:
+    log.info('Loaded JOIN_NOTICE_TOPIC_ID=%s from %s', JOIN_NOTICE_TOPIC_ID, ENV_FILE)
 
 class Form(StatesGroup): waiting_for_input=State()
 router=Router()
@@ -183,6 +199,7 @@ async def render_screen(screen:str,payload:dict,bot:Bot,chat:int,uid:int,state:F
     if screen=='templates': return await show_templates(bot,chat,uid,state,int(payload.get('page',0)))
     if screen=='template_item': return await show_template_item(bot,chat,uid,state,int(payload.get('target',0)))
     if screen=='invites': return await show_invites(bot,chat,uid,state)
+    if screen=='recent_actions': return await show_recent_actions(bot,chat,uid,state,int(payload.get('page',0)))
     if screen=='search_results':
         data=await state.get_data(); return await show_search_results(bot,chat,uid,state,data.get('search_query',''),int(data.get('search_page',0)))
     log.error('Unknown screen %r; falling back to root',screen)
@@ -215,6 +232,13 @@ def app_status(uid:int)->str:
     r=app_row(uid); return r['state'] if r else 'created'
 def save_history(uid:int,tag:str|None,status:str,comment:str|None,answers:str|None,admin:int|None):
     execute('INSERT INTO application_history(user_id,tag,state,comment,answers,reviewed_by,reviewed_at) VALUES(?,?,?,?,?,?,?)',(uid,tag,status,comment,answers,admin,datetime.now(timezone.utc).isoformat()))
+
+def log_admin_action(admin_id:int, action:str, target_id:int|None=None, details:str|None=None):
+    try:
+        execute('INSERT INTO admin_action_log(admin_id,action,target_id,details) VALUES(?,?,?,?)',
+                (int(admin_id),str(action)[:120],int(target_id) if target_id is not None else None,str(details)[:350] if details else None))
+    except Exception:
+        log.exception('Could not write admin action log: admin_id=%s action=%s',admin_id,action)
 
 def lock_app(uid:int,admin_id:int)->tuple[bool,int|None]:
     now=datetime.now(timezone.utc); stale=(now-timedelta(minutes=5)).isoformat()
@@ -309,6 +333,36 @@ async def show_templates(bot,chat,uid,state,page=0):
     if pg: rows.append(pg)
     rows+=nav()
     await safe_edit(bot,chat,uid,'<b>Шаблоны отказа</b>',kb(rows),state)
+async def show_recent_actions(bot,chat,uid,state,page=0):
+    if not auth.is_main_admin(uid):
+        return await denied(bot,chat,uid,state)
+    size=5
+    total_row=execute('SELECT COUNT(*) AS n FROM admin_action_log',one=True)
+    total=int(total_row['n'] if total_row else 0)
+    pages=max(1,(total+size-1)//size)
+    page=max(0,min(int(page),pages-1))
+    rows=execute('SELECT id,admin_id,action,target_id,details,created_at FROM admin_action_log ORDER BY id DESC LIMIT ? OFFSET ?',
+                 (size,page*size),all=True) or []
+    if not rows:
+        body='<b>Недавние действия</b>\n\nЗаписей пока нет.'
+    else:
+        entries=[]
+        for index,item in enumerate(rows):
+            number=total-page*size-index
+            actor=user_mention(item['admin_id'],admin_label(item['admin_id']))
+            target=(f' — {user_mention(item["target_id"])}' if item['target_id'] else '')
+            details=(f'\n   {esc(str(item["details"])[:250])}' if item['details'] else '')
+            stamp=esc(str(item['created_at'] or '').replace('T',' ')[:16])
+            entries.append(f'<b>{number}.</b> {actor} {esc(item["action"])}{target}{details}\n   <i>{stamp}</i>')
+        body='<b>Недавние действия</b>\n\n'+'\n\n'.join(entries)
+    buttons=[]
+    if pages>1:
+        buttons.append([('<' if page>0 else '•',f'ownerlog:page:{max(0,page-1)}'),
+                        (f'{page+1}/{pages}','noop'),
+                        ('>' if page+1<pages else '•',f'ownerlog:page:{min(pages-1,page+1)}')])
+    buttons+=nav()
+    return await safe_edit(bot,chat,uid,body,kb(buttons),state)
+
 async def show_invites(bot,chat,uid,state):
     if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
     s=invites.settings()
@@ -435,6 +489,7 @@ async def handle_input(message:Message,state:FSMContext):
                 await set_input(state,'question_add_choices','choices','text','questions',{})
                 return await safe_edit(message.bot,message.chat.id,uid,'Введите варианты ответа (по одному в строке, минимум 2):',kb([[('← Назад','nav:back')]]),state)
             execute('INSERT INTO questions(question_key,question_text,display_text,order_num,question_type,choices) VALUES(?,?,?,COALESCE((SELECT MAX(order_num)+1 FROM questions),1),?,NULL)',(draft['key'],draft['text'],val,draft.get('type','text')))
+            log_admin_action(uid,'добавил вопрос',None,draft['key'])
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); await navigation.back(state); return await show_questions_menu(message.bot,message.chat.id,uid,state)
         if action=='question_add_choices':
             choices=[x.strip() for x in (message.text or '').split('\n') if x.strip()]
@@ -450,25 +505,31 @@ async def handle_input(message:Message,state:FSMContext):
             if len(choices)<2: raise ValueError('Нужно указать минимум два варианта.')
             if len(choices)>50 or any(len(x)>64 for x in choices): raise ValueError('Максимум 50 вариантов, длина каждого — до 64 символов.')
             key=payload['key']; execute("UPDATE questions SET question_type='choice',choices=? WHERE question_key=?",(json.dumps(choices,ensure_ascii=False),key))
+            log_admin_action(uid,'изменил варианты вопроса',None,key)
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); await navigation.back(state); return await show_question_item(message.bot,message.chat.id,uid,state,key)
         if action in ('question_edit_text','question_edit_display'):
             key=payload['key']; col='question_text' if action=='question_edit_text' else 'display_text'
             if not execute(f'UPDATE questions SET {col}=? WHERE question_key=?',(val,key)): raise ValueError('Вопрос не найден.')
+            log_admin_action(uid,'изменил вопрос' if col=='question_text' else 'изменил отображение вопроса',None,key)
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_question_item(message.bot,message.chat.id,uid,state,key)
         if action=='text_edit':
             execute('UPDATE texts SET text_content=? WHERE text_key=?',(val,payload['key']))
+            log_admin_action(uid,'изменил текст бота',None,payload['key'])
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); await push_screen(state,'text_item',{'key':payload['key']}); return await show_text_item(message.bot,message.chat.id,uid,state,payload['key'])
         if action=='text_format':
             if val not in ('HTML','Markdown','MarkdownV2'): raise ValueError('Допустимые форматы: HTML, Markdown, MarkdownV2.')
             execute('UPDATE texts SET parse_mode=? WHERE text_key=?',(val,payload['key']))
+            log_admin_action(uid,'изменил формат текста',None,f'{payload["key"]}: {val}')
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); await push_screen(state,'text_item',{'key':payload['key']}); return await show_text_item(message.bot,message.chat.id,uid,state,payload['key'])
         if action=='admin_add':
             try: chat=await message.bot.get_chat(val); tag=chat.username
             except Exception: tag=None
             if not auth.add_admin(val,tag): raise ValueError('Администратор уже существует или не добавлен.')
+            log_admin_action(uid,'добавил администратора',int(val))
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_admins(message.bot,message.chat.id,uid,state)
         if action=='admin_remove':
             if not auth.remove_admin(val): raise ValueError('Администратор не найден или является главным администратором.')
+            log_admin_action(uid,'удалил администратора',int(val))
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_admins(message.bot,message.chat.id,uid,state)
         if action=='blacklist_add_user':
             if isinstance(val,str) and val.startswith('@'):
@@ -484,6 +545,7 @@ async def handle_input(message:Message,state:FSMContext):
         if action=='blacklist_add_reason':
             d=await state.get_data(); target=d['blacklist_target']; tag=d.get('blacklist_tag')
             execute('INSERT INTO blacklist(user_id,tag,reason,added_by) VALUES(?,?,?,?)',(target,tag,val,uid))
+            log_admin_action(uid,'добавил в чёрный список',target,val)
             execute("UPDATE applications SET state='canceled',comment=? WHERE user=? AND state='sended'",('Чёрный список: '+val,target))
             await refresh_admin_pending_notice(message.bot)
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_blacklist(message.bot,message.chat.id,uid,state)
@@ -496,11 +558,13 @@ async def handle_input(message:Message,state:FSMContext):
             return await show_blacklist_item(message.bot,message.chat.id,uid,state,found['user_id'])
         if action=='template_add':
             execute('INSERT INTO decline_templates(template_text,added_by) VALUES(?,?)',(val,uid))
+            log_admin_action(uid,'добавил шаблон отказа',None,val)
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_templates(message.bot,message.chat.id,uid,state)
         if action=='invite_chat':
             me=await message.bot.get_me(); member=await message.bot.get_chat_member(val,me.id)
             if member.status not in ('administrator','creator'): raise ValueError('Бот должен быть администратором указанного чата.')
             execute('UPDATE invite_settings SET chat_id=?,updated_by=?',(str(val),uid))
+            log_admin_action(uid,'изменил чат приглашений',None,str(val))
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); return await show_invites(message.bot,message.chat.id,uid,state)
         if action=='application_search':
             await state.set_state(None); await state.update_data(input_context=None); await delete_input(message); await push_screen(state,'search_results',{'page':0}); return await show_search_results(message.bot,message.chat.id,uid,state,str(val),0)
@@ -597,6 +661,7 @@ async def finish_decline(bot,chat,uid,state,target,reason,final=False):
         c.execute('UPDATE applications SET state=?,comment=?,reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL WHERE user=? AND state=\'sended\' AND (locked_by IS NULL OR locked_by=?)',(save_status,reason,uid,datetime.now(timezone.utc).isoformat(),target,uid))
         if c.total_changes==0: raise ValueError('Заявка уже была обработана.')
     save_history(target,r['tag'],save_status,reason,r['answers'],uid)
+    log_admin_action(uid,'окончательно отклонил заявку' if final else 'отклонил заявку',target,reason)
     await refresh_admin_pending_notice(bot)
     await navigation.back(state)
     await navigation.back(state)
@@ -614,6 +679,7 @@ async def approve_application(bot:Bot,target:int,admin_id:int)->tuple[bool,str|N
         cur=c.execute("UPDATE applications SET state='applied',reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL,join_notice_status='pending',join_notice_at=NULL WHERE user=? AND state='sended' AND (locked_by IS NULL OR locked_by=?)",(admin_id,datetime.now(timezone.utc).isoformat(),target,admin_id))
         if cur.rowcount!=1: raise ValueError('Заявка уже обработана.')
     save_history(target,row['tag'],'applied',None,row['answers'],admin_id)
+    log_admin_action(admin_id,'одобрил заявку',target)
     rcon_msg=None; nick=None
     setting=rcon.get_rcon_settings()
     if setting['is_enabled']:
@@ -952,6 +1018,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             if not r or r['state']!='applied': return await safe_edit(bot,chat,uid,'Заявка не одобрена.',kb(nav()),state)
             link=r['invite_link'] or await invites.generate(bot,target,remember=True)
             if link: execute('UPDATE applications SET invite_link=? WHERE user=?',(link,target))
+            log_admin_action(uid,'повторно отправил ссылку',target)
             try: await bot.send_message(target,strip_emoji(f'Ваша ссылка для вступления: {esc(link)}'),parse_mode=ParseMode.HTML) if link else None
             except Exception: pass
             return await show_application_card(bot,chat,uid,state,target)
@@ -961,6 +1028,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             if not r or r['state']!='canceled': return await safe_edit(bot,chat,uid,'Повторная попытка недоступна.',kb(nav()),state)
             save_history(target,r['tag'],'canceled',r['comment'],r['answers'],uid)
             execute("UPDATE applications SET state='created',comment=NULL,answers='{}',locked_by=NULL,locked_at=NULL WHERE user=? AND state='canceled'",(target,))
+            log_admin_action(uid,'разрешил повторную подачу заявки',target)
             try: await bot.send_message(target,'Администрация разрешила подать заявку повторно.')
             except Exception: pass
             return await show_application_card(bot,chat,uid,state,target)
@@ -970,7 +1038,21 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             return await safe_edit(bot,chat,uid,f'<b>Подача заявок</b>\nСейчас: {"открыта" if opened else "закрыта"}',kb([[('Закрыть' if opened else 'Открыть','app:toggle')]]+nav()),state)
         if action=='toggle':
             if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
-            execute('UPDATE applications_settings SET is_open=CASE WHEN is_open=1 THEN 0 ELSE 1 END,updated_by=?',(uid,)); return await callback_router_refresh_settings(bot,chat,uid,state)
+            before=execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)
+            after=not bool(before['is_open']) if before else False
+            execute('UPDATE applications_settings SET is_open=?,updated_by=?',(int(after),uid))
+            log_admin_action(uid,'изменил приём заявок',None,'открыл' if after else 'закрыл')
+            return await callback_router_refresh_settings(bot,chat,uid,state)
+    if ns=='ownerlog':
+        if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
+        action=p[1] if len(p)>1 else ''
+        if action=='menu':
+            await push_screen(state,'recent_actions',{'page':0})
+            return await show_recent_actions(bot,chat,uid,state,0)
+        if action=='page':
+            page=max(0,int(p[2]))
+            await navigation.replace_current(state,'recent_actions',{'page':page})
+            return await show_recent_actions(bot,chat,uid,state,page)
     if ns=='rcon':
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         action=p[1] if len(p)>1 else ''
@@ -980,7 +1062,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if action=='toggle':
             row=execute('SELECT id,is_enabled FROM rcon_settings ORDER BY id LIMIT 1',one=True)
             if not row: execute('INSERT INTO rcon_settings(is_enabled,updated_by) VALUES(0,?)',(uid,)); row=execute('SELECT id,is_enabled FROM rcon_settings ORDER BY id LIMIT 1',one=True)
-            execute('UPDATE rcon_settings SET is_enabled=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(0 if row['is_enabled'] else 1,uid,row['id']))
+            new_enabled=not bool(row['is_enabled'])
+            execute('UPDATE rcon_settings SET is_enabled=?,updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(int(new_enabled),uid,row['id']))
+            log_admin_action(uid,'изменил настройку RCON',None,'включил' if new_enabled else 'выключил')
             return await render_screen('rcon_settings',{},bot,chat,uid,state)
         if action in ('test','list'):
             command='list' if action=='test' else os.getenv('RCON_CHECK_COMMAND','whitelist list')
@@ -1005,6 +1089,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             if not draft.get('key') or not draft.get('text') or not draft.get('display') or (draft.get('type')=='choice' and len(draft.get('choices') or [])<2):
                 return await safe_edit(bot,chat,uid,'Не все данные вопроса заполнены.',kb([[('← Назад','nav:back')]]),state)
             execute('INSERT INTO questions(question_key,question_text,display_text,order_num,question_type,choices) VALUES(?,?,?,COALESCE((SELECT MAX(order_num)+1 FROM questions),1),?,?)',(draft['key'],draft['text'],draft['display'],draft.get('type','text'),json.dumps(draft.get('choices'),ensure_ascii=False) if draft.get('choices') else None))
+            log_admin_action(uid,'добавил вопрос',None,draft['key'])
             await state.update_data(draft_question=None,input_context=None); await state.set_state(None); await navigation.back(state)
             return await show_questions_menu(bot,chat,uid,state)
         if a=='editchoices':
@@ -1018,7 +1103,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             key=p[2]; typ=p[3]
             if typ not in ('text','number','nick','choice'): return await denied(bot,chat,uid,state)
             if typ!='choice':
-                execute('UPDATE questions SET question_type=?,choices=NULL WHERE question_key=?',(typ,key)); await navigation.back(state)
+                execute('UPDATE questions SET question_type=?,choices=NULL WHERE question_key=?',(typ,key))
+                log_admin_action(uid,'изменил тип вопроса',None,f'{key}: {typ}')
+                await navigation.back(state)
             if typ=='choice':
                 await state.update_data(edit_question_key=key)
                 await set_input(state,'question_edit_choices','choices','text','question_item',{'key':key})
@@ -1036,7 +1123,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if a=='delete':
             key=p[2]; await push_screen(state,'question_delete_confirm',{'key':key}); return await safe_edit(bot,chat,uid,f'Подтвердите удаление вопроса <code>{esc(key)}</code>.',kb([[('Да','q:confirmdelete:'+key)], [('← Назад','nav:back')]]),state)
         if a=='confirmdelete':
-            execute('DELETE FROM questions WHERE question_key=?',(p[2],)); await navigation.back(state); await navigation.back(state); return await show_questions_menu(bot,chat,uid,state)
+            execute('DELETE FROM questions WHERE question_key=?',(p[2],))
+            log_admin_action(uid,'удалил вопрос',None,p[2])
+            await navigation.back(state); await navigation.back(state); return await show_questions_menu(bot,chat,uid,state)
     if ns=='txt':
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         a=p[1]
@@ -1068,7 +1157,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if a=='delete':
             target=int(p[2])
             if auth.is_main_admin(target): return await safe_edit(bot,chat,uid,'Главного администратора удалить нельзя.',kb(nav()),state)
-            auth.remove_admin(target); await navigation.back(state); await navigation.back(state); return await show_admins(bot,chat,uid,state)
+            auth.remove_admin(target)
+            log_admin_action(uid,'удалил администратора',target)
+            await navigation.back(state); await navigation.back(state); return await show_admins(bot,chat,uid,state)
     if ns=='bl':
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         a=p[1]
@@ -1079,7 +1170,10 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if a=='search': await set_input(state,'blacklist_search','query','text','blacklist',{}); return await safe_edit(bot,chat,uid,'Введите ID или часть username:',kb([[('← Назад','nav:back')]]),state)
         if a=='delete':
             await push_screen(state,'blacklist_delete_confirm',{'target':int(p[2])}); return await safe_edit(bot,chat,uid,f'Удалить пользователя <code>{p[2]}</code> из чёрного списка?',kb([[('Да','bl:confirmdelete:'+p[2])]]+nav()),state)
-        if a=='confirmdelete': execute('DELETE FROM blacklist WHERE user_id=?',(int(p[2]),)); await navigation.back(state); await navigation.back(state); return await show_blacklist(bot,chat,uid,state)
+        if a=='confirmdelete':
+            target=int(p[2]); execute('DELETE FROM blacklist WHERE user_id=?',(target,))
+            log_admin_action(uid,'удалил из чёрного списка',target)
+            await navigation.back(state); await navigation.back(state); return await show_blacklist(bot,chat,uid,state)
     if ns=='tpl':
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         a=p[1]
@@ -1089,7 +1183,10 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if a=='add': await set_input(state,'template_add','text','text','templates',{}); return await safe_edit(bot,chat,uid,'Введите текст шаблона:',kb([[('← Назад','nav:back')]]),state)
         if a=='delete':
             await push_screen(state,'template_delete_confirm',{'target':int(p[2])}); return await safe_edit(bot,chat,uid,f'Удалить шаблон #{p[2]}?',kb([[('Да','tpl:confirmdelete:'+p[2])]]+nav()),state)
-        if a=='confirmdelete': execute('DELETE FROM decline_templates WHERE id=?',(int(p[2]),)); await navigation.back(state); await navigation.back(state); return await show_templates(bot,chat,uid,state)
+        if a=='confirmdelete':
+            execute('DELETE FROM decline_templates WHERE id=?',(int(p[2]),))
+            log_admin_action(uid,'удалил шаблон отказа',None,f'#{p[2]}')
+            await navigation.back(state); await navigation.back(state); return await show_templates(bot,chat,uid,state)
     if ns=='inv':
         if p[1]=='get':
             if app_status(uid)!='applied': return await safe_edit(bot,chat,uid,'Ссылка доступна только после одобрения заявки.',kb(nav()),state)
@@ -1099,8 +1196,16 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         a=p[1]
         if a=='menu': await push_screen(state,'invites',{}); return await render_screen('invites',{},bot,chat,uid,state)
-        if a=='toggle': execute('UPDATE invite_settings SET is_enabled=CASE WHEN is_enabled=1 THEN 0 ELSE 1 END,updated_by=?',(uid,)); return await render_screen('invites',{},bot,chat,uid,state)
-        if a=='auto': execute('UPDATE invite_settings SET auto_approve=CASE WHEN auto_approve=1 THEN 0 ELSE 1 END,updated_by=?',(uid,)); return await render_screen('invites',{},bot,chat,uid,state)
+        if a=='toggle':
+            before=invites.settings()['enabled']; after=not before
+            execute('UPDATE invite_settings SET is_enabled=?,updated_by=?',(int(after),uid))
+            log_admin_action(uid,'изменил настройку ссылок',None,'включил' if after else 'выключил')
+            return await render_screen('invites',{},bot,chat,uid,state)
+        if a=='auto':
+            before=invites.settings()['auto']; after=not before
+            execute('UPDATE invite_settings SET auto_approve=?,updated_by=?',(int(after),uid))
+            log_admin_action(uid,'изменил автоодобрение заявок на вступление',None,'включил' if after else 'выключил')
+            return await render_screen('invites',{},bot,chat,uid,state)
         if a=='chat': await set_input(state,'invite_chat','chat','chat_id','invites',{}); return await safe_edit(bot,chat,uid,'Введите числовой ID чата. Бот должен быть администратором:',kb([[('← Назад','nav:back')]]),state)
         if a=='topic_toggle':
             if not execute("SELECT 1 FROM questions WHERE question_key='nick' LIMIT 1",one=True):
@@ -1111,7 +1216,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
                 return await safe_edit(bot,chat,uid,'Сначала задайте ID чата для приглашений.',kb(nav()),state)
             if not current['join_topic_enabled'] and (not current.get('join_topic_id') or int(current['join_topic_id']) <= 0):
                 return await safe_edit(bot,chat,uid,'Укажите корректный JOIN_NOTICE_TOPIC_ID в .env и перезапустите бота.',kb(nav()),state)
-            execute('UPDATE invite_settings SET join_topic_enabled=CASE WHEN join_topic_enabled=1 THEN 0 ELSE 1 END,updated_by=?',(uid,))
+            new_enabled=not bool(current['join_topic_enabled'])
+            execute('UPDATE invite_settings SET join_topic_enabled=?,updated_by=?',(int(new_enabled),uid))
+            log_admin_action(uid,'изменил отправку уведомлений после вступления',None,'включил' if new_enabled else 'выключил')
             return await show_invites(bot,chat,uid,state)
         if a=='generate':
             link=await invites.generate(bot,None,remember=True); return await safe_edit(bot,chat,uid,f'Ссылка: {esc(link or "Не удалось создать ссылку. Проверьте настройки и права бота.")}',kb(nav('inv:menu')),state)

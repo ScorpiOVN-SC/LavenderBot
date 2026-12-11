@@ -55,7 +55,8 @@ async def build_admin_menu(bot, chat_id, uid, state, payload):
         rows += [[('Вопросы','q:list:0'),('Тексты','txt:list:0')],
                  [('Админы','adm:list:0'),('Чёрный список','bl:list:0')],
                  [('Шаблоны отказа','tpl:list:0'),('Приглашения','inv:menu')],
-                 [('Настройка заявок','app:settings'),('Настройка RCON','rcon:menu')]]
+                 [('Настройка заявок','app:settings'),('Настройка RCON','rcon:menu')],
+                 [('Недавние действия','ownerlog:menu')]]
     return '<b>Lavender Park / Панель управления</b>', make_kb(rows)
 
 

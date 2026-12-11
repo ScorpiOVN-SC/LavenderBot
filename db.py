@@ -54,10 +54,23 @@ def init_db():
       '''CREATE TABLE IF NOT EXISTS applications_settings (id INTEGER PRIMARY KEY AUTOINCREMENT,is_open INTEGER DEFAULT 1,updated_by INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
       '''CREATE TABLE IF NOT EXISTS ui_sessions (chat_id INTEGER NOT NULL,user_id INTEGER NOT NULL,anchor_message_id INTEGER,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(chat_id,user_id))''',
       '''CREATE TABLE IF NOT EXISTS rcon_settings (id INTEGER PRIMARY KEY AUTOINCREMENT,is_enabled INTEGER DEFAULT 0,updated_by INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
-      '''CREATE TABLE IF NOT EXISTS admin_pending_notices (admin_id INTEGER PRIMARY KEY,message_id INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''
+      '''CREATE TABLE IF NOT EXISTS admin_pending_notices (admin_id INTEGER PRIMARY KEY,message_id INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
+      '''CREATE TABLE IF NOT EXISTS admin_action_log (id INTEGER PRIMARY KEY AUTOINCREMENT,admin_id INTEGER NOT NULL,action TEXT NOT NULL,target_id INTEGER,details TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''
     ]
     with transaction(immediate=True) as c:
         for q in schema: c.execute(q)
+        c.execute('CREATE INDEX IF NOT EXISTS idx_admin_action_log_created ON admin_action_log(id DESC)')
+        # Seed the new owner log with application decisions already stored in legacy history.
+        if not c.execute('SELECT 1 FROM admin_action_log LIMIT 1').fetchone():
+            c.execute('''INSERT INTO admin_action_log(admin_id,action,target_id,details,created_at)
+                         SELECT reviewed_by,
+                                CASE state WHEN 'applied' THEN 'одобрил заявку'
+                                     WHEN 'canceled_final' THEN 'окончательно отклонил заявку'
+                                     ELSE 'отклонил заявку' END,
+                                user_id, comment, COALESCE(reviewed_at,CURRENT_TIMESTAMP)
+                         FROM application_history
+                         WHERE reviewed_by IS NOT NULL AND state IN ('applied','canceled','canceled_final')
+                         ORDER BY id''')
         # Older deployments may have tables missing newer columns.
         required = {
           'applications': {'created_at':'TIMESTAMP','locked_by':'INTEGER','locked_at':'TIMESTAMP','reviewed_by':'INTEGER','reviewed_at':'TIMESTAMP','invite_link':'TEXT','answers':"TEXT DEFAULT '{}'",'comment':'TEXT','tag':'TEXT','state':"TEXT DEFAULT 'created'",'join_notice_status':"TEXT DEFAULT 'pending'",'join_notice_at':'TIMESTAMP'},
