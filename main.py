@@ -4,14 +4,30 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
-# Load the deployment configuration before importing project modules.
-# db.py reads LAVENDER_DATA_DIR / LAVENDER_DB_PATH at import time.
+# Load configuration before importing project modules. db.py reads its paths
+# during import, so the environment must be prepared first. Accept both the
+# deployment path (/data/.env) and project-local .env files. Empty values in
+# one file must not hide a valid value in another file. Real process variables
+# have the highest priority.
+PROJECT_DIR = Path(__file__).resolve().parent
+ENV_CANDIDATES = [PROJECT_DIR / '.env', Path.cwd() / '.env', Path('/data/.env')]
+ENV_FILES_LOADED = []
 try:
-    from dotenv import load_dotenv
-    ENV_FILE = Path('/data/.env')
-    load_dotenv(dotenv_path=ENV_FILE, override=True)
+    from dotenv import dotenv_values
+    file_values = {}
+    for candidate in dict.fromkeys(ENV_CANDIDATES):
+        if candidate.is_file():
+            values = dotenv_values(candidate)
+            for key, value in values.items():
+                if value is not None and str(value).strip():
+                    file_values[key] = str(value).strip()
+            ENV_FILES_LOADED.append(str(candidate))
+    process_values = dict(os.environ)
+    os.environ.update(file_values)
+    os.environ.update(process_values)
 except ImportError:
-    ENV_FILE = Path('/data/.env')
+    pass
+ENV_FILE = Path('/data/.env') if Path('/data/.env').is_file() else (PROJECT_DIR / '.env')
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -50,11 +66,11 @@ log=logging.getLogger('lavender')
 if not ENV_FILE.is_file():
     log.warning('Environment file not found: %s', ENV_FILE)
 elif not JOIN_NOTICE_TOPIC_ID_RAW:
-    log.warning('JOIN_NOTICE_TOPIC_ID is empty in %s', ENV_FILE)
+    log.warning('JOIN_NOTICE_TOPIC_ID is empty. Checked config files: %s', ', '.join(ENV_FILES_LOADED) or 'none')
 elif JOIN_NOTICE_TOPIC_ID is None or JOIN_NOTICE_TOPIC_ID <= 0:
-    log.warning('JOIN_NOTICE_TOPIC_ID must be a positive integer in %s', ENV_FILE)
+    log.warning('JOIN_NOTICE_TOPIC_ID must be a positive integer. Checked config files: %s', ', '.join(ENV_FILES_LOADED) or 'none')
 else:
-    log.info('Loaded JOIN_NOTICE_TOPIC_ID=%s from %s', JOIN_NOTICE_TOPIC_ID, ENV_FILE)
+    log.info('Loaded JOIN_NOTICE_TOPIC_ID=%s (config files checked: %s)', JOIN_NOTICE_TOPIC_ID, ', '.join(ENV_FILES_LOADED) or 'process environment')
 
 class Form(StatesGroup): waiting_for_input=State()
 router=Router()
@@ -1230,24 +1246,53 @@ async def callback_router_refresh_settings(bot,chat,uid,state):
 
 @router.message(CommandStart())
 async def start(message:Message,state:FSMContext):
-    if message.chat.type!='private': return
-    await state.clear()
-    uid=message.from_user.id; touch_user(message.from_user)
-    await navigation.reset(state,'admin_menu' if auth.is_admin(uid) else 'main_menu')
-    await state.update_data(is_admin=auth.is_admin(uid),in_chat=None)
-    await remove_legacy_keyboard(message.bot,message.chat.id,uid)
-    if not auth.is_admin(uid):
-        execute('INSERT OR IGNORE INTO applications(user,tag,state,answers) VALUES(?,?,\'created\',\'{}\')',(uid,message.from_user.username))
-    row=get_session(message.chat.id,uid)
-    if row and row['anchor_message_id']:
-        try: await message.bot.delete_message(message.chat.id,row['anchor_message_id'])
-        except Exception: pass
-    if not auth.is_admin(uid) and await user_is_chat_member(message.bot,uid,state,force=True):
-        await show_already_member(message.bot,message.chat.id,uid,state)
-    else:
-        await home(message.bot,message.chat.id,uid,state)
-    # Delete the /start command so the private chat stays visually clean.
-    await delete_input(message)
+    # /start is an unconditional entry point: it always resets the current
+    # flow and opens the correct menu, regardless of membership/application
+    # status or any stale FSM/session data.
+    if message.chat.type != 'private' or not message.from_user:
+        return
+    uid = message.from_user.id
+    menu_rendered = False
+    try:
+        await state.clear()
+        try:
+            touch_user(message.from_user)
+        except Exception:
+            log.exception('Could not update user profile during /start: user_id=%s', uid)
+        try:
+            if not auth.is_admin(uid):
+                execute("INSERT OR IGNORE INTO applications(user,tag,state,answers) VALUES(?,?,'created','{}')",
+                        (uid, message.from_user.username))
+        except Exception:
+            log.exception('Could not initialize application during /start: user_id=%s', uid)
+        try:
+            await remove_legacy_keyboard(message.bot, message.chat.id, uid)
+        except Exception:
+            log.exception('Could not remove legacy keyboard during /start: user_id=%s', uid)
+        # Do not gate the menu on get_chat_member(): membership only affects
+        # application actions, not the ability to open the main menu.
+        await home(message.bot, message.chat.id, uid, state)
+        menu_rendered = True
+    except Exception:
+        log.exception('/start menu rendering failed: user_id=%s chat_id=%s', uid, message.chat.id)
+        # Last-resort visible response if the normal screen renderer/database
+        # session cannot be used. This is intentionally a real menu entrypoint.
+        try:
+            await state.clear()
+            is_admin = auth.is_admin(uid)
+            fallback_rows = ([[('Открыть панель администратора', 'menu:home')]] if is_admin
+                             else [[('О сервере', 'menu:server')], [('Подать заявку', 'app:start')]])
+            fallback = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+                for row in fallback_rows
+            ])
+            await message.bot.send_message(message.chat.id, 'Главное меню Lavender Park', reply_markup=fallback)
+            menu_rendered = True
+        except Exception:
+            log.exception('Fallback /start menu delivery failed: user_id=%s', uid)
+    # Keep /start in chat if menu delivery failed; otherwise remove it.
+    if menu_rendered:
+        await delete_input(message)
 
 @router.message(Command('approve'))
 async def manual_approve(message:Message):
