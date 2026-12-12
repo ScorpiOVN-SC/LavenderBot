@@ -115,6 +115,14 @@ def reviewer_for_application(row):
     return (int(reviewer),reviewed_at) if reviewer else (None,reviewed_at)
 def kb(rows:list[list[tuple[str,str]]])->InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=strip_emoji(t),callback_data=d) for t,d in row] for row in rows])
+
+def profile_button(uid:int)->InlineKeyboardButton:
+    return InlineKeyboardButton(text='Открыть профиль', url=f'tg://user?id={int(uid)}')
+
+def kb_with_profile(rows:list[list[tuple[str,str]]], uid:int)->InlineKeyboardMarkup:
+    markup=kb(rows)
+    markup.inline_keyboard.append([profile_button(uid)])
+    return markup
 def nav(back:str|None=None)->list[list[tuple[str,str]]]:
     # The stack is the only return destination; legacy back arguments are ignored.
     return [[('← Назад','nav:back')]]
@@ -424,7 +432,8 @@ async def show_app_preview(bot,chat,uid,state):
         value=answers.get(q['question_key'],'Не заполнено')
         lines.append(esc(q['display_text'].replace('{answer}',str(value))))
     await state.set_state(None); await state.update_data(input_context=None)
-    await safe_edit(bot,chat,uid,'\n\n'.join(lines),kb([[('Отправить','app:submit')],[('← Назад','app:back'),('Отменить заявку','app:cancel')]]),state)
+    preview_rows=[[('Отправить','app:submit')],[('← Назад','app:back'),('Отменить заявку','app:cancel')]]
+    await safe_edit(bot,chat,uid,'\n\n'.join(lines),kb_with_profile(preview_rows, uid),state)
 
 # ---------- universal input processor ----------
 def valid_input(kind:str,value:str)->tuple[bool,Any,str]:
@@ -658,8 +667,8 @@ async def show_application_card(bot,chat,uid,state,target):
     elif r['state']=='sended': rows=[[('Одобрить','app:approve:'+str(target)),('Отклонить','app:decline:'+str(target))],[('Заблокировать','app:lock:'+str(target)),('Пропустить','app:skipreview')]]
     elif r['state']=='applied': rows=[[('Повторно отправить ссылку','app:resend:'+str(target))]]
     elif r['state']=='canceled': rows=[[('Дать ещё одну попытку','app:retry:'+str(target))]]
-    rows+=nav('app:search')
-    await safe_edit(bot,chat,uid,'\n\n'.join(lines),kb(rows),state)
+    markup=kb_with_profile(rows+nav('app:search'), target)
+    await safe_edit(bot,chat,uid,'\n\n'.join(lines),markup,state)
 async def review_next(bot,chat,uid,state):
     d=await state.get_data(); previous=d.get('current_review_uid')
     r=execute("SELECT user FROM applications WHERE state='sended' AND user<>COALESCE(?, -1) ORDER BY created_at,id LIMIT 1",(previous,),one=True)
@@ -819,9 +828,12 @@ def pending_word(count:int)->str:
         noun='новая заявка' if last==1 else ('новые заявки' if 2<=last<=4 else 'новых заявок')
     return f'{count} {noun}'
 
-async def refresh_admin_pending_notice(bot:Bot, admin_id:int|None=None):
+async def refresh_admin_pending_notice(bot:Bot, admin_id:int|None=None, latest_target:int|None=None):
     """Keep one separate, editable pending-count message per administrator."""
     count=pending_application_count()
+    if latest_target is None and count:
+        latest_row=execute("SELECT user FROM applications WHERE state='sended' ORDER BY created_at DESC,id DESC LIMIT 1",one=True)
+        latest_target=int(latest_row['user']) if latest_row else None
     recipients=[admin_id] if admin_id is not None else await admin_recipients()
     for recipient in recipients:
         row=execute('SELECT message_id FROM admin_pending_notices WHERE admin_id=?',(recipient,),one=True)
@@ -835,6 +847,8 @@ async def refresh_admin_pending_notice(bot:Bot, admin_id:int|None=None):
             continue
         text=pending_word(count)
         markup=kb([[('Открыть заявки','app:review:0')]])
+        if latest_target:
+            markup.inline_keyboard.append([profile_button(latest_target)])
         if message_id:
             try:
                 await bot.edit_message_text(chat_id=recipient,message_id=message_id,text=text,reply_markup=markup,disable_web_page_preview=True)
@@ -860,7 +874,7 @@ async def refresh_admin_pending_notice(bot:Bot, admin_id:int|None=None):
 async def notify_new_application(bot:Bot,target:int):
     """Refresh the single pending-count message instead of sending per-application messages."""
     if app_row(target):
-        await refresh_admin_pending_notice(bot)
+        await refresh_admin_pending_notice(bot, latest_target=target)
 
 
 # ---------- callbacks: one dispatcher with namespace routing ----------
@@ -901,7 +915,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
                     details.append(f'Рассмотрел: {user_mention(reviewer,admin_label(reviewer))}')
                     if reviewed_at: details.append(f'Дата решения: {esc(reviewed_at)}')
             if reason: details.append(esc(reason))
-            return await safe_edit(bot,chat,uid,'\n'.join(details),kb(nav()),state)
+            return await safe_edit(bot,chat,uid,'\n'.join(details),kb_with_profile(nav(), uid),state)
     if ns=='appsearch':
         if not auth.is_admin(uid): return await denied(bot,chat,uid,state)
         d=await state.get_data(); page=int(p[2]); await navigation.replace_current(state,'search_results',{'page':page}); return await show_search_results(bot,chat,uid,state,d.get('search_query',''),page)
@@ -1246,53 +1260,115 @@ async def callback_router_refresh_settings(bot,chat,uid,state):
 
 @router.message(CommandStart())
 async def start(message:Message,state:FSMContext):
-    # /start is an unconditional entry point: it always resets the current
-    # flow and opens the correct menu, regardless of membership/application
-    # status or any stale FSM/session data.
-    if message.chat.type != 'private' or not message.from_user:
+    """Reliable /start entry point: send a fresh menu first, delete /start only after success."""
+    uid = int(message.from_user.id) if message.from_user else 0
+    chat_id = int(message.chat.id)
+    event_id = getattr(message, "message_id", None)
+    if not uid:
+        log.warning("START ignored: no from_user chat_id=%s message_id=%s chat_type=%s",
+                    chat_id, event_id, getattr(message.chat, "type", None))
         return
-    uid = message.from_user.id
-    menu_rendered = False
+
+    log.info("START received: user_id=%s chat_id=%s message_id=%s chat_type=%s",
+             uid, chat_id, event_id, message.chat.type)
+    sent = None
+    is_admin = False
     try:
-        await state.clear()
-        try:
-            touch_user(message.from_user)
-        except Exception:
-            log.exception('Could not update user profile during /start: user_id=%s', uid)
-        try:
-            if not auth.is_admin(uid):
-                execute("INSERT OR IGNORE INTO applications(user,tag,state,answers) VALUES(?,?,'created','{}')",
-                        (uid, message.from_user.username))
-        except Exception:
-            log.exception('Could not initialize application during /start: user_id=%s', uid)
-        try:
-            await remove_legacy_keyboard(message.bot, message.chat.id, uid)
-        except Exception:
-            log.exception('Could not remove legacy keyboard during /start: user_id=%s', uid)
-        # Do not gate the menu on get_chat_member(): membership only affects
-        # application actions, not the ability to open the main menu.
-        await home(message.bot, message.chat.id, uid, state)
-        menu_rendered = True
-    except Exception:
-        log.exception('/start menu rendering failed: user_id=%s chat_id=%s', uid, message.chat.id)
-        # Last-resort visible response if the normal screen renderer/database
-        # session cannot be used. This is intentionally a real menu entrypoint.
         try:
             await state.clear()
-            is_admin = auth.is_admin(uid)
-            fallback_rows = ([[('Открыть панель администратора', 'menu:home')]] if is_admin
-                             else [[('О сервере', 'menu:server')], [('Подать заявку', 'app:start')]])
-            fallback = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
-                for row in fallback_rows
-            ])
-            await message.bot.send_message(message.chat.id, 'Главное меню Lavender Park', reply_markup=fallback)
-            menu_rendered = True
+            log.info("START step=state_cleared user_id=%s", uid)
         except Exception:
-            log.exception('Fallback /start menu delivery failed: user_id=%s', uid)
-    # Keep /start in chat if menu delivery failed; otherwise remove it.
-    if menu_rendered:
-        await delete_input(message)
+            log.exception("START step=state_clear_failed user_id=%s", uid)
+
+        try:
+            touch_user(message.from_user)
+            log.info("START step=user_touched user_id=%s", uid)
+        except Exception:
+            log.exception("START step=user_touch_failed user_id=%s", uid)
+
+        try:
+            is_admin = bool(auth.is_admin(uid))
+            log.info("START step=role_resolved user_id=%s is_admin=%s", uid, is_admin)
+        except Exception:
+            log.exception("START step=role_resolve_failed user_id=%s", uid)
+
+        if not is_admin:
+            try:
+                execute("INSERT OR IGNORE INTO applications(user,tag,state,answers) VALUES(?,?,'created','{}')",
+                        (uid, message.from_user.username))
+                log.info("START step=application_initialized user_id=%s", uid)
+            except Exception:
+                log.exception("START step=application_init_failed user_id=%s", uid)
+
+        try:
+            await navigation.reset(state, 'admin_menu' if is_admin else 'main_menu')
+            await state.update_data(is_admin=is_admin, input_context=None)
+            log.info("START step=navigation_reset user_id=%s screen=%s",
+                     uid, 'admin_menu' if is_admin else 'main_menu')
+        except Exception:
+            log.exception("START step=navigation_reset_failed user_id=%s", uid)
+
+        # Always send a NEW menu message; never trust a possibly stale anchor.
+        try:
+            builder = screens.SCREENS['admin_menu' if is_admin else 'main_menu']
+            menu_text, menu_markup = await builder(message.bot, chat_id, uid, state, {})
+            log.info("START step=menu_built user_id=%s screen=%s text_len=%s buttons=%s",
+                     uid, 'admin_menu' if is_admin else 'main_menu',
+                     len(menu_text or ''), sum(len(row) for row in menu_markup.inline_keyboard) if menu_markup else 0)
+            sent = await message.bot.send_message(
+                chat_id, menu_text, reply_markup=menu_markup,
+                parse_mode=ParseMode.HTML, disable_web_page_preview=True
+            )
+            log.info("START step=menu_sent user_id=%s chat_id=%s menu_message_id=%s",
+                     uid, chat_id, sent.message_id)
+        except Exception:
+            log.exception("START step=normal_menu_failed user_id=%s chat_id=%s", uid, chat_id)
+
+        if sent is None:
+            try:
+                fallback_rows = ([[('Открыть панель администратора', 'menu:home')]] if is_admin
+                                 else [[('О сервере', 'menu:server')], [('Подать заявку', 'app:start')]])
+                sent = await message.bot.send_message(
+                    chat_id, 'Главное меню Lavender Park', reply_markup=kb(fallback_rows),
+                    disable_web_page_preview=True
+                )
+                log.warning("START step=fallback_menu_sent user_id=%s chat_id=%s menu_message_id=%s",
+                            uid, chat_id, sent.message_id)
+            except Exception:
+                log.exception("START step=fallback_menu_failed user_id=%s chat_id=%s", uid, chat_id)
+
+        if sent is not None:
+            try:
+                set_anchor(chat_id, uid, sent.message_id)
+                await state.update_data(anchor_message_id=sent.message_id)
+                log.info("START step=anchor_saved user_id=%s message_id=%s", uid, sent.message_id)
+            except Exception:
+                log.exception("START step=anchor_save_failed user_id=%s message_id=%s", uid, sent.message_id)
+
+            try:
+                await remove_legacy_keyboard(message.bot, chat_id, uid)
+            except Exception:
+                log.exception("START step=legacy_keyboard_cleanup_failed user_id=%s", uid)
+
+            if is_admin:
+                try:
+                    await refresh_admin_pending_notice(message.bot, uid)
+                except Exception:
+                    log.exception("START step=pending_notice_refresh_failed user_id=%s", uid)
+
+            try:
+                await message.delete()
+                log.info("START step=command_deleted user_id=%s command_message_id=%s", uid, event_id)
+            except (TelegramBadRequest, TelegramForbiddenError) as exc:
+                log.warning("START step=command_delete_denied user_id=%s message_id=%s error=%s",
+                            uid, event_id, exc)
+            except Exception:
+                log.exception("START step=command_delete_failed user_id=%s message_id=%s", uid, event_id)
+        else:
+            log.error("START finished_without_menu: keeping /start message user_id=%s chat_id=%s",
+                      uid, chat_id)
+    except Exception:
+        log.exception("START unexpected fatal error user_id=%s chat_id=%s", uid, chat_id)
 
 @router.message(Command('approve'))
 async def manual_approve(message:Message):
@@ -1394,6 +1470,7 @@ async def main():
     db.init_db(); db.backup_database()
     bot=Bot(TOKEN,session=AiohttpSession(timeout=30))
     dp=Dispatcher(storage=MemoryStorage()); dp.include_router(router)
+    log.info('Dispatcher ready: /start handler registered before FSM/text handlers; router=%s', router.name)
     try:
         await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
