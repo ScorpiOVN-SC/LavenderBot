@@ -56,7 +56,9 @@ async def build_admin_menu(bot, chat_id, uid, state, payload):
                  [('Админы','adm:list:0'),('Чёрный список','bl:list:0')],
                  [('Шаблоны отказа','tpl:list:0'),('Приглашения','inv:menu')],
                  [('Настройка заявок','app:settings'),('Настройка RCON','rcon:menu')],
-                 [('Недавние действия','ownerlog:menu')]]
+                 [('Недавние действия','ownerlog:menu')],
+                 [('Сборка','cfg:tab:build'),('Видео «О сервере»','cfg:tab:video')],
+                 [('Триггеры в группе','cfg:tab:trg'),('Пометка «отмечено»','cfg:tab:mark')]]
     return '<b>Lavender Park / Панель управления</b>', make_kb(rows)
 
 
@@ -66,7 +68,7 @@ async def build_main_menu(bot, chat_id, uid, state, payload):
     status = row['state'] if row else 'created'
     setting = execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)
     opened = bool(setting['is_open']) if setting else True
-    rows = [[('О сервере','menu:server')]]
+    rows = [[('О сервере','menu:server')],[('Сборка','build:open')]]
     if status == 'applied': rows.insert(0,[('Получить ссылку','inv:get')]); rows.append([('Информация о заявке','menu:status')])
     elif status in ('sended','canceled','canceled_final'): rows.append([('Информация о заявке','menu:status')])
     elif opened: rows.insert(0,[('Подать заявку','app:start')])

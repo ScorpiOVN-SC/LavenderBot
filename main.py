@@ -5,38 +5,21 @@ from pathlib import Path
 from typing import Any
 
 # Load configuration before importing project modules. db.py reads its paths
-# during import, so the environment must be prepared first. Accept both the
-# deployment path (/data/.env) and project-local .env files. Empty values in
-# one file must not hide a valid value in another file. Real process variables
-# have the highest priority.
+# during import, so the environment must be prepared first. /data/.env, when it
+# exists, is the single authoritative file (see envconfig.py); the project-local
+# .env is only a fallback for setups without /data/.env.
 PROJECT_DIR = Path(__file__).resolve().parent
-ENV_CANDIDATES = [PROJECT_DIR / '.env', Path.cwd() / '.env', Path('/data/.env')]
-ENV_FILES_LOADED = []
-try:
-    from dotenv import dotenv_values
-    file_values = {}
-    for candidate in dict.fromkeys(ENV_CANDIDATES):
-        if candidate.is_file():
-            values = dotenv_values(candidate)
-            for key, value in values.items():
-                if value is not None and str(value).strip():
-                    file_values[key] = str(value).strip()
-            ENV_FILES_LOADED.append(str(candidate))
-    process_values = dict(os.environ)
-    os.environ.update(file_values)
-    os.environ.update(process_values)
-except ImportError:
-    pass
-ENV_FILE = Path('/data/.env') if Path('/data/.env').is_file() else (PROJECT_DIR / '.env')
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import envconfig
+ENV_FILES_LOADED, ENV_SOURCES = envconfig.load_env(PROJECT_DIR)
+ENV_FILE = envconfig.DATA_ENV_PATH if envconfig.DATA_ENV_PATH.is_file() else (PROJECT_DIR / '.env')
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ChatJoinRequest, ChatMemberUpdated, ReplyKeyboardRemove
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ChatJoinRequest, ChatMemberUpdated, ReplyKeyboardRemove, MessageReactionUpdated
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
@@ -46,7 +29,8 @@ from db import execute, transaction
 import auth, invites
 from spam import check_spam
 from validation import validate_answer, validate_application_answers
-import navigation, screens, rcon
+import navigation, screens, rcon, features
+import settings_store
 
 TOKEN=os.getenv('API_TOKEN','').strip()
 JOIN_NOTICE_TOPIC_ID_RAW=os.getenv('JOIN_NOTICE_TOPIC_ID','').strip()
@@ -70,7 +54,8 @@ elif not JOIN_NOTICE_TOPIC_ID_RAW:
 elif JOIN_NOTICE_TOPIC_ID is None or JOIN_NOTICE_TOPIC_ID <= 0:
     log.warning('JOIN_NOTICE_TOPIC_ID must be a positive integer. Checked config files: %s', ', '.join(ENV_FILES_LOADED) or 'none')
 else:
-    log.info('Loaded JOIN_NOTICE_TOPIC_ID=%s (config files checked: %s)', JOIN_NOTICE_TOPIC_ID, ', '.join(ENV_FILES_LOADED) or 'process environment')
+    log.info('Loaded JOIN_NOTICE_TOPIC_ID=%s from %s', JOIN_NOTICE_TOPIC_ID, ENV_SOURCES.get('JOIN_NOTICE_TOPIC_ID', 'process environment'))
+log.info('APPROVED_TOPIC_ID=%s from %s; config files used: %s', APPROVED_TOPIC_ID, ENV_SOURCES.get('APPROVED_TOPIC_ID', 'default/process environment'), ', '.join(ENV_FILES_LOADED) or 'none')
 
 class Form(StatesGroup): waiting_for_input=State()
 router=Router()
@@ -211,6 +196,7 @@ async def render_screen(screen:str,payload:dict,bot:Bot,chat:int,uid:int,state:F
     payload=payload or {}
     if screen in ('main_menu','admin_menu','questions_menu','rcon_settings'):
         return await navigation.render_screen(screen,payload,registry=screens.SCREENS,bot=bot,chat_id=chat,uid=uid,state=state,safe_edit=safe_edit)
+    if screen in features.SCREENS: return await features.render(screen,payload,bot,chat,uid,state)
     if screen=='questions': return await show_questions_menu(bot,chat,uid,state,int(payload.get('page',0)))
     if screen in ('application_card','approval_result'): return await show_application_card(bot,chat,uid,state,int(payload.get('target',0)))
     if screen=='question_item': return await show_question_item(bot,chat,uid,state,payload.get('key'))
@@ -458,6 +444,7 @@ async def handle_input(message:Message,state:FSMContext):
         log.warning('Text input received without input_context: user_id=%s chat_id=%s state=%s text=%r', uid, message.chat.id, await state.get_state(), (message.text or '')[:120])
         await state.clear(); await delete_input(message); return
     action=ctx.get('action'); payload=ctx.get('payload') or {}; kind=ctx.get('input_kind')
+    if action in features.CFG_ACTIONS: return await features.handle_cfg_input(message,state,ctx)
     log.info('Admin input received: user_id=%s action=%s field=%s kind=%s text=%r', uid, action, ctx.get('field'), kind, (message.text or '')[:120])
     # Authorization is checked before parsing or mutating anything.
     admin_actions={'question_add_key','question_add_text','question_add_display','question_edit_text','question_edit_display','question_add_choices','question_edit_choices','text_edit','text_format','admin_add','admin_remove','blacklist_add_user','blacklist_add_reason','blacklist_search','template_add','invite_chat','application_search','decline_reason'}
@@ -804,6 +791,8 @@ async def maybe_send_join_topic_notice(bot:Bot,target:int)->bool:
         text=f'{name}\nНик: <code>{esc(nick)}</code>'
         sent=await bot.send_message(chat_id=chat_id,text=text,message_thread_id=int(settings['join_topic_id']),parse_mode=ParseMode.HTML,disable_web_page_preview=True)
         execute("UPDATE applications SET join_notice_status='sent',join_notice_at=CURRENT_TIMESTAMP WHERE user=? AND state='applied'",(target,))
+        try: settings_store.track_nick_notice(chat_id,sent.message_id,int(settings['join_topic_id']),target,text)
+        except Exception: log.exception('could not track nick notice: message_id=%s',sent.message_id)
         log.info('Join-topic notice sent: user_id=%s chat_id=%s topic_id=%s message_id=%s',target,chat_id,settings['join_topic_id'],sent.message_id)
         return True
     except Exception:
@@ -903,7 +892,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
     if ns=='noop': return
     if ns=='menu':
         if p[1]=='home': return await home(bot,chat,uid,state)
-        if p[1]=='server': return await safe_edit(bot,chat,uid,esc(get_text('server_info_text')),kb(nav()),state)
+        if p[1]=='server':
+            await push_screen(state,'server_info',{})
+            return await features.show_server(bot,chat,uid,state)
         if p[1]=='closed': return await safe_edit(bot,chat,uid,esc(get_text('applications_closed_text')),kb(nav()),state)
         if p[1]=='status':
             r=app_row(uid); status=r['state'] if r else 'created'; reason=r['comment'] if r else None
@@ -1073,6 +1064,8 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             execute('UPDATE applications_settings SET is_open=?,updated_by=?',(int(after),uid))
             log_admin_action(uid,'изменил приём заявок',None,'открыл' if after else 'закрыл')
             return await callback_router_refresh_settings(bot,chat,uid,state)
+    if ns=='build': return await features.build_callback(bot,chat,uid,state,p)
+    if ns=='cfg': return await features.cfg_callback(bot,chat,uid,state,p)
     if ns=='ownerlog':
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         action=p[1] if len(p)>1 else ''
@@ -1402,6 +1395,17 @@ async def input_handler(message:Message,state:FSMContext):
         return
     await handle_input(message,state)
 
+@router.message(features.is_trigger_message)
+async def group_trigger(message:Message,bot:Bot):
+    """Trigger replies work only in the configured group; other chats never reach this handler."""
+    try: await features.handle_trigger_message(message,bot)
+    except Exception: log.exception('group trigger handler failed')
+
+@router.message_reaction()
+async def admin_reaction(event:MessageReactionUpdated,bot:Bot):
+    try: await features.handle_reaction(event,bot)
+    except Exception: log.exception('reaction handler failed')
+
 @router.message(F.text)
 async def stray_text(message:Message,state:FSMContext):
     if message.chat.type!='private' or not message.from_user: return
@@ -1464,6 +1468,8 @@ async def join_request(req:ChatJoinRequest,bot:Bot):
             await maybe_send_join_topic_notice(bot,req.from_user.id)
             try: await bot.send_message(req.from_user.id,'Вы приняты в Lavender Park.')
             except Exception: log.exception('could not send join approval confirmation: user_id=%s',req.from_user.id)
+
+features.bind(safe_edit=safe_edit,esc=esc,strip_emoji=strip_emoji,set_input=set_input,push_screen=push_screen,log_admin_action=log_admin_action,denied=denied,delete_input=delete_input,get_session=get_session,get_text=get_text,home=home)
 
 async def main():
     if not TOKEN: raise RuntimeError('Не задан API_TOKEN')

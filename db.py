@@ -55,7 +55,13 @@ def init_db():
       '''CREATE TABLE IF NOT EXISTS ui_sessions (chat_id INTEGER NOT NULL,user_id INTEGER NOT NULL,anchor_message_id INTEGER,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(chat_id,user_id))''',
       '''CREATE TABLE IF NOT EXISTS rcon_settings (id INTEGER PRIMARY KEY AUTOINCREMENT,is_enabled INTEGER DEFAULT 0,updated_by INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
       '''CREATE TABLE IF NOT EXISTS admin_pending_notices (admin_id INTEGER PRIMARY KEY,message_id INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
-      '''CREATE TABLE IF NOT EXISTS admin_action_log (id INTEGER PRIMARY KEY AUTOINCREMENT,admin_id INTEGER NOT NULL,action TEXT NOT NULL,target_id INTEGER,details TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)'''
+      '''CREATE TABLE IF NOT EXISTS admin_action_log (id INTEGER PRIMARY KEY AUTOINCREMENT,admin_id INTEGER NOT NULL,action TEXT NOT NULL,target_id INTEGER,details TEXT,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
+      # Key/value settings edited from the admin panel (values are JSON). Missing key == default.
+      '''CREATE TABLE IF NOT EXISTS bot_settings (key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_by INTEGER,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
+      # Media messages already delivered to a user (video / build files), so re-opening a screen does not resend them.
+      '''CREATE TABLE IF NOT EXISTS media_messages (user_id INTEGER NOT NULL,media_key TEXT NOT NULL,signature TEXT NOT NULL,message_ids TEXT NOT NULL,updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(user_id,media_key))''',
+      # Bot messages with player nicks posted to the forum topic; reactions are matched against this table.
+      '''CREATE TABLE IF NOT EXISTS nick_notices (chat_id INTEGER NOT NULL,message_id INTEGER NOT NULL,topic_id INTEGER,user_id INTEGER,base_html TEXT NOT NULL,marked INTEGER NOT NULL DEFAULT 0,marked_by INTEGER,marked_at TIMESTAMP,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(chat_id,message_id))'''
     ]
     with transaction(immediate=True) as c:
         for q in schema: c.execute(q)
