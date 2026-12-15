@@ -42,7 +42,7 @@ def execute(sql, params=(), one=False, all=False):
 def init_db():
     """Create missing tables and add only missing legacy columns; existing data is preserved."""
     schema = [
-      '''CREATE TABLE IF NOT EXISTS applications (id INTEGER PRIMARY KEY AUTOINCREMENT,user INTEGER NOT NULL UNIQUE,tag TEXT,state TEXT DEFAULT 'created',comment TEXT,answers TEXT DEFAULT '{}',created_at TIMESTAMP,locked_by INTEGER,locked_at TIMESTAMP,reviewed_by INTEGER,reviewed_at TIMESTAMP,invite_link TEXT,join_notice_status TEXT DEFAULT 'pending',join_notice_at TIMESTAMP)''',
+      '''CREATE TABLE IF NOT EXISTS applications (id INTEGER PRIMARY KEY AUTOINCREMENT,user INTEGER NOT NULL UNIQUE,tag TEXT,state TEXT DEFAULT 'created',comment TEXT,answers TEXT DEFAULT '{}',created_at TIMESTAMP,locked_by INTEGER,locked_at TIMESTAMP,reviewed_by INTEGER,reviewed_at TIMESTAMP,invite_link TEXT,invite_chat_id TEXT,join_notice_status TEXT DEFAULT 'pending',join_notice_at TIMESTAMP)''',
       '''CREATE TABLE IF NOT EXISTS application_history (id INTEGER PRIMARY KEY AUTOINCREMENT,user_id INTEGER NOT NULL,tag TEXT,state TEXT,comment TEXT,answers TEXT,reviewed_by INTEGER,reviewed_at TIMESTAMP,created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''',
       '''CREATE TABLE IF NOT EXISTS questions (id INTEGER PRIMARY KEY AUTOINCREMENT,question_key TEXT NOT NULL UNIQUE,question_text TEXT NOT NULL,display_text TEXT NOT NULL,order_num INTEGER NOT NULL DEFAULT 0,question_type TEXT NOT NULL DEFAULT 'text',choices TEXT DEFAULT NULL)''',
       '''CREATE TABLE IF NOT EXISTS texts (id INTEGER PRIMARY KEY AUTOINCREMENT,text_key TEXT NOT NULL UNIQUE,text_content TEXT NOT NULL,parse_mode TEXT DEFAULT 'HTML',description TEXT)''',
@@ -79,7 +79,7 @@ def init_db():
                          ORDER BY id''')
         # Older deployments may have tables missing newer columns.
         required = {
-          'applications': {'created_at':'TIMESTAMP','locked_by':'INTEGER','locked_at':'TIMESTAMP','reviewed_by':'INTEGER','reviewed_at':'TIMESTAMP','invite_link':'TEXT','answers':"TEXT DEFAULT '{}'",'comment':'TEXT','tag':'TEXT','state':"TEXT DEFAULT 'created'",'join_notice_status':"TEXT DEFAULT 'pending'",'join_notice_at':'TIMESTAMP'},
+          'applications': {'created_at':'TIMESTAMP','locked_by':'INTEGER','locked_at':'TIMESTAMP','reviewed_by':'INTEGER','reviewed_at':'TIMESTAMP','invite_link':'TEXT','invite_chat_id':'TEXT','answers':"TEXT DEFAULT '{}'",'comment':'TEXT','tag':'TEXT','state':"TEXT DEFAULT 'created'",'join_notice_status':"TEXT DEFAULT 'pending'",'join_notice_at':'TIMESTAMP'},
           'admins': {'tag':'TEXT','first_name':'TEXT','last_name':'TEXT','display_name':'TEXT','last_seen':'TIMESTAMP'},
           'bot_users': {'username':'TEXT','first_name':'TEXT','last_name':'TEXT','display_name':'TEXT','last_seen':'TIMESTAMP','legacy_keyboard_removed':'INTEGER DEFAULT 0'},
           'invite_settings': {'chat_id':'TEXT','is_enabled':'INTEGER DEFAULT 0','last_invite_link':'TEXT','last_generated_at':'TIMESTAMP','updated_by':'INTEGER','auto_approve':'INTEGER DEFAULT 0','join_topic_enabled':'INTEGER DEFAULT 0','join_topic_id':'INTEGER','topic_input_admin_id':'INTEGER'},

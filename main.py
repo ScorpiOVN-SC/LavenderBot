@@ -135,6 +135,7 @@ def set_anchor(chat_id:int,uid:int,mid:int):
 async def safe_edit(bot:Bot,chat_id:int,uid:int,text:str,markup:InlineKeyboardMarkup|None,state:FSMContext|None=None):
     text=strip_emoji(text)
     if state:
+        await features.cleanup_for_screen(bot,chat_id,uid,state)
         data=await state.get_data()
         try: kb_dump=markup.model_dump(exclude_none=True) if markup else None
         except Exception: kb_dump=str(markup)
@@ -681,6 +682,34 @@ async def finish_decline(bot,chat,uid,state,target,reason,final=False):
     except Exception: pass
     await review_next(bot,chat,uid,state)
 
+async def send_fresh_menu(bot:Bot,uid:int):
+    """Replace a user's (possibly stale) menu with a new one, e.g. after the admin allows a retry."""
+    try:
+        row=get_session(uid,uid); old=row['anchor_message_id'] if row else None
+        text,markup=await screens.build_main_menu(bot,uid,uid,None,{})
+        sent=await bot.send_message(uid,text,reply_markup=markup,parse_mode=ParseMode.HTML,disable_web_page_preview=True)
+        set_anchor(uid,uid,sent.message_id)
+        if old:
+            try: await bot.delete_message(uid,old)
+            except Exception: pass
+    except Exception: log.exception('could not refresh menu for %s',uid)
+
+async def user_invite_link(bot:Bot,uid:int,regenerate:bool=False)->str|None:
+    """Invite link for an approved user, always for the *current* invite chat.
+    A stored link is reused only if it was generated for the chat that is configured now."""
+    row=app_row(uid); s=invites.settings(); current=str(s['chat_id']) if s.get('chat_id') else None
+    link=row['invite_link'] if row else None
+    stored_chat=row['invite_chat_id'] if row and 'invite_chat_id' in row.keys() else None
+    if link and not regenerate and current and stored_chat is not None and str(stored_chat)==current:
+        return link
+    new=await invites.generate(bot,uid,remember=True)
+    if new:
+        execute('UPDATE applications SET invite_link=?,invite_chat_id=? WHERE user=?',(new,current,uid))
+        return new
+    # Generation failed: keep an old link only when it cannot belong to a different chat.
+    if link and not regenerate and (stored_chat is None or str(stored_chat)==current): return link
+    return None
+
 async def approve_application(bot:Bot,target:int,admin_id:int)->tuple[bool,str|None]:
     """Persist approval first; RCON failures never roll back the application decision."""
     if not auth.is_admin(admin_id): raise PermissionError('Недостаточно прав')
@@ -711,9 +740,8 @@ async def approve_application(bot:Bot,target:int,admin_id:int)->tuple[bool,str|N
             rcon_msg='Уже в вайтлисте'
         elif rcon_msg and not rcon_msg.startswith('Ошибка') and rcon_msg!='Ник не указан - вайтлист не обновлён':
             rcon_msg='Добавлен в вайтлист'
-    link=await invites.generate(bot,target,remember=True)
+    link=await user_invite_link(bot,target,regenerate=True)
     if link:
-        execute('UPDATE applications SET invite_link=? WHERE user=?',(link,target))
         try: await bot.send_message(target,strip_emoji(f'Ваша заявка одобрена. Ссылка для вступления: {esc(link)}'),parse_mode=ParseMode.HTML)
         except Exception: pass
     else:
@@ -1037,8 +1065,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             if not auth.is_admin(uid): return await denied(bot,chat,uid,state)
             target=int(p[2]); r=app_row(target)
             if not r or r['state']!='applied': return await safe_edit(bot,chat,uid,'Заявка не одобрена.',kb(nav()),state)
-            link=r['invite_link'] or await invites.generate(bot,target,remember=True)
-            if link: execute('UPDATE applications SET invite_link=? WHERE user=?',(link,target))
+            link=await user_invite_link(bot,target,regenerate=True)
             log_admin_action(uid,'повторно отправил ссылку',target)
             try: await bot.send_message(target,strip_emoji(f'Ваша ссылка для вступления: {esc(link)}'),parse_mode=ParseMode.HTML) if link else None
             except Exception: pass
@@ -1050,8 +1077,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             save_history(target,r['tag'],'canceled',r['comment'],r['answers'],uid)
             execute("UPDATE applications SET state='created',comment=NULL,answers='{}',locked_by=NULL,locked_at=NULL WHERE user=? AND state='canceled'",(target,))
             log_admin_action(uid,'разрешил повторную подачу заявки',target)
-            try: await bot.send_message(target,'Администрация разрешила подать заявку повторно.')
+            try: await bot.send_message(target,'Администрация разрешила подать заявку повторно. Нажмите «Подать заявку» в главном меню.')
             except Exception: pass
+            await send_fresh_menu(bot,target)
             return await show_application_card(bot,chat,uid,state,target)
         if action=='settings':
             if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
@@ -1213,8 +1241,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
     if ns=='inv':
         if p[1]=='get':
             if app_status(uid)!='applied': return await safe_edit(bot,chat,uid,'Ссылка доступна только после одобрения заявки.',kb(nav()),state)
-            r=app_row(uid); link=r['invite_link'] if r else None
-            if not link: link=await invites.generate(bot,uid); execute('UPDATE applications SET invite_link=? WHERE user=?',(link,uid))
+            link=await user_invite_link(bot,uid)
             return await safe_edit(bot,chat,uid,f'Ваша ссылка: {esc(link or "Ссылка пока недоступна. Обратитесь к администрации.")}',kb(nav()),state)
         if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
         a=p[1]
@@ -1301,6 +1328,8 @@ async def start(message:Message,state:FSMContext):
         except Exception:
             log.exception("START step=navigation_reset_failed user_id=%s", uid)
 
+        try: await features.cleanup_media(message.bot, chat_id, uid)
+        except Exception: log.exception('START step=media_cleanup_failed user_id=%s', uid)
         # Always send a NEW menu message; never trust a possibly stale anchor.
         try:
             builder = screens.SCREENS['admin_menu' if is_admin else 'main_menu']

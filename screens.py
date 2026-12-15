@@ -68,8 +68,8 @@ async def build_main_menu(bot, chat_id, uid, state, payload):
     status = row['state'] if row else 'created'
     setting = execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)
     opened = bool(setting['is_open']) if setting else True
-    rows = [[('О сервере','menu:server')],[('Сборка','build:open')]]
-    if status == 'applied': rows.insert(0,[('Получить ссылку','inv:get')]); rows.append([('Информация о заявке','menu:status')])
+    rows = [[('О сервере','menu:server')]]
+    if status == 'applied': rows.insert(0,[('Получить ссылку','inv:get')]); rows.append([('Сборка','build:open')]); rows.append([('Информация о заявке','menu:status')])
     elif status in ('sended','canceled','canceled_final'): rows.append([('Информация о заявке','menu:status')])
     elif opened: rows.insert(0,[('Подать заявку','app:start')])
     else: rows.insert(0,[('Приём заявок закрыт','menu:closed')])

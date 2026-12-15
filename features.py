@@ -85,6 +85,33 @@ async def _send_by_kind(bot: Bot, chat: int, kind: str, file_id: str, item: dict
     return await bot.send_document(chat, document=file_id, **common)
 
 
+# Media belongs to exactly one screen. When any other screen is shown, it is deleted.
+SCREEN_MEDIA = {'server_info': ('video_server',), 'build_pirate': ('build_pirate',), 'build_license': ('build_license',)}
+
+
+async def cleanup_media(bot: Bot, chat: int, uid: int, keep: tuple = ()) -> None:
+    rows = execute('SELECT media_key FROM media_messages WHERE user_id=?', (uid,), all=True) or []
+    for row in rows:
+        key = row['media_key']
+        if key in keep:
+            continue
+        for mid in S.forget_media(uid, key):
+            try:
+                await bot.delete_message(chat_id=chat, message_id=mid)
+            except Exception as e:
+                log.debug('media cleanup: %s/%s: %s', chat, mid, e)
+
+
+async def cleanup_for_screen(bot: Bot, chat: int, uid: int, state) -> None:
+    """Called before every render: keep only the media of the screen that is on top of the stack."""
+    try:
+        stack = (await state.get_data()).get('navigation_stack') or []
+        top = stack[-1].get('screen') if stack else None
+        await cleanup_media(bot, chat, uid, SCREEN_MEDIA.get(top, ()))
+    except Exception:
+        log.exception('media cleanup failed')
+
+
 async def ensure_media(bot: Bot, chat: int, uid: int, state, media_key: str, items: list[dict]) -> bool:
     """Show ``items`` once. If they were already delivered and are still in the chat,
     nothing is sent. Sending always uses the cached file_id - no upload/download."""
@@ -136,12 +163,19 @@ async def show_server(bot, chat, uid, state):
     return await D.safe_edit(bot, chat, uid, D.esc(D.get_text('server_info_text')), mk([[('← Назад', 'nav:back')]]), state)
 
 
+def _build_allowed(uid: int) -> bool:
+    """«Сборка» is for users with an approved application (admins may preview)."""
+    if auth.is_admin(uid):
+        return True
+    row = execute('SELECT state FROM applications WHERE user=?', (uid,), one=True)
+    return bool(row and row['state'] == 'applied')
+
+
 async def show_build(screen: str, bot, chat, uid, state):
     rows = []
+    if not _build_allowed(uid):
+        return await D.safe_edit(bot, chat, uid, 'Сборка доступна после одобрения заявки.', mk([[('← Назад', 'nav:back')]]), state)
     if screen == 'build':
-        video = S.video_for('build')
-        if video:
-            await ensure_media(bot, chat, uid, state, 'video_build', [dict(video, type='video')])
         text = S.text_or('build.q_text')
         rows.append([(_label('build.btn_license'), 'build:license'), (_label('build.btn_pirate'), 'build:pirate')])
     elif screen == 'build_pirate':

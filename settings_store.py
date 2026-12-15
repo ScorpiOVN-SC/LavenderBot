@@ -27,8 +27,6 @@ FIELDS: dict[str, dict] = {
     'build.license_files': dict(tab='build', kind='files', label='Лицензия: доп. вложения', default=[]),
     # --- Видео «О сервере» -------------------------------------------------
     'video.file':   dict(tab='video', kind='video', label='Видео', default=None),
-    'video.screen': dict(tab='video', kind='choice', label='Экран привязки', default='server',
-                         choices={'server': 'О сервере', 'build': 'Сборка (первый экран)'}),
     # --- Триггеры в группе -----------------------------------------------
     'trg.enabled':      dict(tab='trg', kind='bool', label='Триггерные ответы', default=False),
     'trg.group_id':     dict(tab='trg', kind='chat_id', label='ID группы (target_group_id)', default=None),
@@ -49,7 +47,7 @@ TABS: dict[str, dict] = {
     'build': dict(title='Сборка', preview='build:open',
                   hint='Раздел «Сборка» в главном меню. Незаполненные ссылка и вложения скрываются.'),
     'video': dict(title='Видео «О сервере»', preview='menu:server',
-                  hint='Видео загружается один раз (хранится как file_id) и не отправляется повторно при навигации.'),
+                  hint='Видео хранится как file_id, показывается только на экране «О сервере» и удаляется при выходе из него (при следующем открытии отправляется заново по file_id).'),
     'trg':   dict(title='Триггеры в группе',  preview=None,
                   hint='Бот отвечает только в указанной группе. В группе у бота должны быть права читать сообщения (отключите Privacy Mode или сделайте бота админом).'),
     'mark':  dict(title='Пометка «отмечено»', preview=None,
@@ -118,11 +116,8 @@ def get_video() -> dict | None:
 
 
 def video_for(screen: str) -> dict | None:
-    """The video bound to ``screen`` ('server' / 'build'), or None."""
-    bound = get('video.screen')
-    if bound not in FIELDS['video.screen']['choices']:
-        bound = 'server'
-    return get_video() if bound == screen else None
+    """The video is shown on the «О сервере» screen only."""
+    return get_video() if screen == 'server' else None
 
 
 # ---------------------------------------------------------------- validation
