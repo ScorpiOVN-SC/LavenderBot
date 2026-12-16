@@ -55,6 +55,25 @@ function h(tag, props, ...kids) {
   for (const c of kids.flat(Infinity)) { if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(String(c))); }
   return e;
 }
+function richText(source, className) {
+  const root = h('span', className ? { class: className } : {});
+  const parser = new DOMParser();
+  const doc = parser.parseFromString('<body>' + String(source || '') + '</body>', 'text/html');
+  const allowed = new Set(['B','STRONG','I','EM','U','S','DEL','CODE','PRE','BR','A']);
+  const copy = (node, parent) => {
+    if (node.nodeType === Node.TEXT_NODE) { parent.append(document.createTextNode(node.nodeValue || '')); return; }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (!allowed.has(node.tagName)) { [...node.childNodes].forEach(n => copy(n, parent)); return; }
+    const el = document.createElement(node.tagName.toLowerCase());
+    if (node.tagName === 'A') { const href = node.getAttribute('href') || ''; if (/^(https:\/\/|tg:\/\/)/i.test(href)) { el.href = href; el.rel = 'noopener noreferrer'; } else { [...node.childNodes].forEach(n => copy(n, parent)); return; } }
+    [...node.childNodes].forEach(n => copy(n, el)); parent.append(el);
+  };
+  [...doc.body.childNodes].forEach(n => copy(n, root)); return root;
+}
+function editorToolbar(area) {
+  const tools = [['B','<b>','</b>'],['I','<i>','</i>'],['U','<u>','</u>'],['Код','<code>','</code>']];
+  return h('div', { class: 'format-tools' }, tools.map(([label, open, close]) => h('button', { type:'button', class:'btn sm soft', onclick:() => { const a=area.selectionStart,b=area.selectionEnd,v=area.value; area.setRangeText(open+v.slice(a,b)+close,a,b,'select'); area.focus(); } }, label)));
+}
 function svg(paths, extra) {
   const s = document.createElementNS(NS, 'svg'); s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('fill', 'none');
   s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '1.8'); s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round');
@@ -205,8 +224,9 @@ SCREENS.home = async () => {
   wrap.append(topbar(pill(st)),
     h('section', { class: 'hero' }, h('h1', {}, 'Открой Minecraft по-новому!'), h('p', { class: 'pre' }, m.welcome), h('div', { class: 'row' }, cta)));
   wrap.append(h('h2', {}, 'Стань частью Lavender'));
+  const stepIcons = [['M3 12l18-9-7 18-3-7-8-2z','M11 14l4-4'],['M12 3v3m0 12v3M5.6 5.6l2.1 2.1m8.6 8.6 2.1 2.1M3 12h3m12 0h3'],['M5 12l4 4L19 6']];
   [['01', 'Подай заявку', 'Ответь на несколько вопросов о себе — это займёт пару минут.'], ['02', 'Дождись решения', 'Администрация рассмотрит заявку, ты получишь уведомление в Telegram.'], ['03', 'Заходи на сервер', 'После одобрения придёт ссылка для вступления и станет доступна сборка.']]
-    .forEach(([n, t, d], i) => wrap.append(h('div', { class: 'card step step-card step-card--' + (i + 1) }, h('div', { class: 'num' }, n), h('div', {}, h('h3', {}, t), h('p', { class: 'muted small' }, d)))));
+    .forEach(([n, t, d], i) => wrap.append(h('div', { class: 'card step step-card step-card--' + (i + 1) }, h('div', { class: 'step-number' }, n, svg(stepIcons[i])), h('div', { class:'step-copy' }, h('h3', {}, t), h('p', { class: 'muted small' }, d)))));
   return wrap;
 };
 async function getInvite() { const r = await api('invite'); await sheet(close => [h('h3', {}, 'Ссылка для вступления'), h('p', { class: 'pre', style: 'word-break:break-all;margin-bottom:14px' }, r.link),
@@ -215,11 +235,10 @@ async function getInvite() { const r = await api('invite'); await sheet(close =>
 SCREENS.about = async () => {
   const [m, d] = await Promise.all([ME.v ? ME.v : loadMe(), api('server')]);
   return h('div', { class: 'screen screen-about' }, topbar(),
-    h('section', { class: 'about-identity' },
-      serverMark('about-mark'),
-      h('div', {}, h('h2', {}, 'Lavender Park'), h('p', {}, 'Minecraft-сервер / своё сообщество'))),
-    title('О сервере'), h('div', { class: 'card about-copy' }, h('p', { class: 'pre' }, d.text)),
-    d.has_video ? h('button', { class: 'btn block', onclick: e => busy(e.target, async () => { await api('server_video'); toast('Видео отправлено в чат с ботом'); }) }, 'Показать видео в чате') : null);
+    title('О сервере'), h('div', { class: 'card about-copy' }, richText(d.text, 'pre')),
+    d.video_url ? h('video', { class:'server-video', src:d.video_url, controls:true, autoplay:true, muted:true, playsinline:true, preload:'metadata' }) : null,
+    d.rules_url ? h('button', { class:'btn block soft', onclick:() => openUrl(d.rules_url) }, 'Правила сервера') : null,
+    d.has_video && !d.video_url ? h('button', { class: 'btn block', onclick: e => busy(e.target, async () => { await api('server_video'); toast('Видео отправлено в чат с ботом'); }) }, 'Открыть видео в Telegram') : null);
 };
 
 SCREENS.status = async () => {
@@ -267,7 +286,7 @@ SCREENS.apply = async () => {
     box.replaceChildren();
     if (i >= qs.length) {
       const err = h('div', { class: 'err-box', hidden: true });
-      box.append(title('Проверьте заявку'), h('div', { class: 'card' }, qs.map(q => h('div', { class: 'qa' }, h('div', { class: 'q' }, q.text), h('div', { class: 'pre' }, ans[q.key] || '—')))), err,
+      box.append(title('Проверьте заявку'), h('div', { class: 'card' }, qs.map(q => h('div', { class: 'qa' }, richText(q.text, 'q'), h('div', { class: 'pre' }, ans[q.key] || '—')))), err,
         h('div', { class: 'row' }, h('button', { class: 'btn soft', onclick: () => { i = qs.length - 1; draw(); } }, 'Назад'),
           h('button', { class: 'btn', onclick: e => busy(e.target, async () => { err.hidden = true;
             try { const r = await api('submit', { answers: ans }); clearDraft(); toast(r.message || 'Заявка отправлена'); await loadMe(); root('status'); }
@@ -277,7 +296,7 @@ SCREENS.apply = async () => {
     const q = qs[i]; let input;
     const next = h('button', { class: 'btn', disabled: !valid(q, ans[q.key]), onclick: () => { i++; draw(); } }, i === qs.length - 1 ? 'К проверке' : 'Далее');
     const upd = v => { ans[q.key] = v; saveDraft(ans); next.disabled = !valid(q, v); };
-    box.append(h('div', { class: 'muted small' }, `Вопрос ${i + 1} из ${qs.length}`), h('div', { class: 'progress' }, h('i', { style: `width:${Math.round(i / qs.length * 100)}%` })), h('h3', { style: 'margin-bottom:14px;font-size:20px' }, q.text));
+    box.append(h('div', { class: 'muted small' }, `Вопрос ${i + 1} из ${qs.length}`), h('div', { class: 'progress' }, h('i', { style: `width:${Math.round(i / qs.length * 100)}%` })), richText(q.text, 'question-heading'));
     const kind = String(q.type || 'text').trim().toLowerCase();
     if (kind === 'choice') {
       box.setAttribute('role', 'radiogroup');
@@ -319,31 +338,35 @@ SCREENS.branch = async ({ b }) => {
 const appItem = (it, extra) => h('div', { class: 'card click', onclick: () => go('card', { uid: it.uid }) }, h('div', { class: 'list-item' },
   h('div', { class: 'grow' }, h('h3', { class: 'ellipsis' }, it.name), h('p', { class: 'muted small' }, 'ID ' + it.uid + (it.created_at ? ' — ' + fmtDate(it.created_at) : '') + (it.locked_by ? ' — у ' + it.locked_by : ''))), extra || pill(it.state)));
 SCREENS.queue = async () => {
-  const [m, d] = await Promise.all([loadMe(), api('a_pending')]); renderTabs();
+  const [m, d] = await Promise.all([loadMe(), api('a_pending')]); renderTabs(); if (d.expired_count) toast(`Автоматически освобождено заявок: ${d.expired_count}`);
   return h('div', {}, topbar(h('button', { class: 'btn sm soft', onclick: show }, 'Обновить')), title('Заявки', d.items.length ? `На рассмотрении: ${d.items.length}` : 'Новых заявок нет'),
     d.items.length ? d.items.map(it => appItem(it, pill('sended'))) : notice('Всё разобрано', 'Когда придёт новая заявка, она появится здесь.'));
 };
 SCREENS.search = async () => {
-  const out = h('div'), inp = h('input', { placeholder: 'ID, @username или часть ника', enterkeyhint: 'search' });
-  const run = () => busy(btn, async () => { const q = inp.value.trim(); if (!q) return; const d = await api('a_search', { q }); out.replaceChildren(...(d.items.length ? d.items.map(it => appItem(it)) : [notice('Ничего не найдено')])); });
-  const btn = h('button', { class: 'btn', onclick: run }, 'Найти'); inp.addEventListener('keydown', e => { if (e.key === 'Enter') run(); });
-  return h('div', {}, topbar(), title('Поиск заявок'), h('div', { class: 'row', style: 'flex-wrap:nowrap;margin-bottom:14px' }, inp, btn), out);
+  const out = h('div', { class:'search-results' }), inp = h('input', { placeholder: 'ID, @username или часть ника', enterkeyhint: 'search' });
+  let timer = null, last = '';
+  const run = async () => { const q = inp.value.trim(); if (q === last) return; last = q; try { const d = await api('a_search', { q }); if (d.expired_count) toast(`Автоматически освобождено заявок: ${d.expired_count}`); out.replaceChildren(...(d.items.length ? d.items.map(it => appItem(it)) : [notice(q ? 'Ничего не найдено' : 'Заявок пока нет')])); } catch(e) { toast(e.message,true); } };
+  inp.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(run, 180); });
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') { clearTimeout(timer); last=''; run(); } });
+  await run();
+  return h('div', {}, topbar(), title('Поиск заявок', 'Подсказки обновляются по мере ввода'), h('div', { class: 'search-input' }, inp), out);
 };
 SCREENS.card = async ({ uid }) => {
   const c = await api('a_card', { uid }), me = ME.v.user.id;
+  if (c.lock_expired) toast('Истёк тайм-аут рассмотрения. Заявки автоматически освобождены.');
+  if (c.lock_expires_at) { const wait=Math.max(0,c.lock_expires_at-Date.now()); if (wait<=4*60*60*1000) setTimeout(()=>{ const cur=nav.stack[nav.stack.length-1]; if(cur && cur.name==='card' && Number(cur.params.uid)===Number(uid)) toast('Время рассмотрения истекло. Заявка автоматически освобождена.'); },wait); }
   const act = (label, kind, fn, ask) => h('button', { class: 'btn ' + kind, onclick: e => busy(e.target, async () => { if (ask && !(await confirmSheet(ask[0], ask[1], label, kind))) return; await fn(); }) }, label);
   const done = (msg, to) => { toast(msg); loadMe().then(() => { to ? swap('card', { uid }) : back(); }); };
   const actions = h('div', { class: 'col', style: 'margin-top:6px' });
   if (c.state === 'sended') {
     actions.append(act('Одобрить', 'ok', async () => { const r = await api('a_approve', { uid }); done('Заявка одобрена' + (r.rcon ? ' — RCON: ' + r.rcon : '')); }, ['Одобрить заявку?', c.name]));
     actions.append(h('button', { class: 'btn bad', onclick: () => declineSheet(uid, c.name, () => done('Заявка отклонена')) }, 'Отклонить'));
-    actions.append(act('Взять в работу', 'soft', async () => { await api('a_lock', { uid }); toast('Заявка закреплена за вами'); }));
   }
   if (c.state === 'applied') actions.append(act('Повторно отправить ссылку', '', async () => { await api('a_resend', { uid }); toast('Новая ссылка отправлена пользователю'); }, ['Создать и отправить новую ссылку?', 'Пользователь получит её в чате с ботом.']));
   if (c.state === 'canceled' && !c.blacklisted) actions.append(act('Дать ещё одну попытку', '', async () => { await api('a_retry', { uid }); done('Повторная подача разрешена', true); }, ['Разрешить повторную подачу?', 'Прошлые ответы будут очищены.']));
   return h('div', {}, topbar(pill(c.state)), title(c.name, 'ID ' + c.uid + (c.username ? ' — @' + c.username : '')),
     c.locked_by ? h('div', { class: 'err-box' }, 'Заявку удерживает: ' + c.locked_by) : null,
-    h('div', { class: 'card' }, c.answers.map(a => h('div', { class: 'qa' }, h('div', { class: 'q' }, a.q), h('div', { class: 'pre' }, a.a))),
+    h('div', { class: 'card' }, c.answers.map(a => h('div', { class: 'qa' }, richText(a.q, 'q'), h('div', { class: 'pre' }, a.a))),
       c.reviewer ? h('p', { class: 'small muted', style: 'margin-top:10px' }, 'Рассмотрел: ' + c.reviewer + (c.reviewed_at ? ' — ' + fmtDate(c.reviewed_at) : '')) : null,
       c.comment ? h('p', { class: 'small', style: 'margin-top:6px;color:var(--bad)' }, c.comment) : null),
     h('a', { class: 'btn soft block', style: 'margin-bottom:10px', href: 'tg://user?id=' + c.uid }, 'Открыть профиль'), actions);
@@ -362,7 +385,7 @@ async function declineSheet(uid, name, onDone) {
 
 /* ---------- admin: management (main admins) ---------- */
 const MANAGE = [['settings', 'Настройки', 'Приём заявок, приглашения, RCON'], ['questions', 'Вопросы анкеты', 'Добавить, изменить, удалить'], ['texts', 'Тексты бота', 'Приветствие, «О сервере» и др.'],
-  ['templates', 'Шаблоны отказа', 'Быстрые причины отклонения'], ['blacklist', 'Чёрный список', 'Блокировка пользователей'], ['admins', 'Администраторы', 'Выдача и снятие прав'], ['log', 'Недавние действия', 'Журнал решений']];
+  ['features', 'Дополнительные настройки', 'Мини-приложение, видео, триггеры и другие функции'], ['templates', 'Шаблоны отказа', 'Быстрые причины отклонения'], ['blacklist', 'Чёрный список', 'Блокировка пользователей'], ['admins', 'Администраторы', 'Выдача и снятие прав'], ['log', 'Недавние действия', 'Журнал решений']];
 SCREENS.manage = async () => {
   if (!ME.v) await loadMe();
   if (!ME.v.user.is_main) return h('div', {}, topbar(), title('Управление'), notice('Только для главных администраторов', 'Вы можете рассматривать заявки на вкладке «Заявки».'));
@@ -377,28 +400,43 @@ SCREENS.m_settings = async () => {
   body.append(topbar(), title('Настройки'), row('Приём заявок', 'Если выключить, пользователи не смогут подать заявку', 'applications_open', s.applications_open),
     row('Ссылки-приглашения', s.invite.chat_id ? 'Чат: ' + s.invite.chat_id : 'ID чата задаётся в панели бота', 'invite_enabled', s.invite.enabled),
     row('Автоодобрение вступления', 'Заявки на вступление по ссылке одобряются автоматически', 'invite_auto', s.invite.auto), row('RCON (вайтлист)', 'Добавлять ник в вайтлист при одобрении', 'rcon_enabled', s.rcon_enabled));
+  const lock = h('input', { type:'number', min:1, max:240, value:s.lock_minutes || 15 });
+  const rules = h('input', { type:'url', placeholder:'https://...', value:s.rules_url || '' });
+  body.append(h('div',{class:'card col'},h('h3',{},'Автоматическая блокировка рассмотрения'),h('p',{class:'muted small'},'При открытии заявка автоматически закрепляется за администратором. Если он не вынес решение, блокировка снимается по таймеру.'),h('label',{class:'f'},'Тайм-аут, минут'),lock,h('button',{class:'btn block',onclick:e=>busy(e.target,async()=>{await api('m_set',{key:'review_lock_minutes',value:lock.value});toast('Тайм-аут сохранён');})},'Сохранить тайм-аут')),
+    h('div',{class:'card col'},h('h3',{},'Правила сервера'),h('p',{class:'muted small'},'Ссылка появится в разделе «О сервере».'),rules,h('button',{class:'btn block',onclick:e=>busy(e.target,async()=>{await api('m_set',{key:'rules_url',value:rules.value});toast('Ссылка сохранена');})},'Сохранить ссылку')));
   return body;
+};
+SCREENS.m_features = async () => {
+  const d=await api('m_feature_settings');
+  const groups=d.groups.map(g=>h('section',{class:'feature-settings'},title(g.title),g.items.map(item=>{
+    const save=async value=>{await api('m_feature_save',{key:item.key,value});toast('Настройка сохранена');};
+    if(item.kind==='bool') return h('div',{class:'card list-item'},h('div',{class:'grow'},h('h3',{},item.label)),sw(!!item.value,async input=>{try{await save(input.checked);}catch(e){input.checked=!input.checked;toast(e.message,true);}}));
+    if(item.kind==='choice') {const select=h('select',{},Object.entries(item.choices||{}).map(([v,l])=>h('option',{value:v,selected:v===item.value||null},l)));return h('div',{class:'card col'},h('label',{class:'f'},item.label),select,h('button',{class:'btn block',onclick:e=>busy(e.target,()=>save(select.value))},'Сохранить'));}
+    const input=item.kind==='lines'?h('textarea',{value:Array.isArray(item.value)?item.value.join('\n'):''}):h('input',{type:item.kind==='int'?'number':item.kind==='url'?'url':'text',value:item.value==null?'':item.value,min:item.min,max:item.max});
+    return h('div',{class:'card col'},h('label',{class:'f'},item.label),input,h('button',{class:'btn block',onclick:e=>busy(e.target,()=>save(item.kind==='lines'?input.value.split('\n'):input.value))},'Сохранить'));
+  })));
+  return h('div',{},topbar(),title('Дополнительные настройки','Доступные параметры функций бота'),groups);
 };
 SCREENS.m_questions = async () => {
   const d = await api('m_questions');
   return h('div', {}, topbar(h('button', { class: 'btn sm', onclick: () => go('m_qedit', { q: null }) }, 'Добавить')), title('Вопросы анкеты'),
-    d.items.map(q => h('div', { class: 'card click', onclick: () => go('m_qedit', { q }) }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, q.text), h('p', { class: 'muted small' }, q.key + ' / ' + q.type)), h('span', { class: 'muted' }, '›')))));
+    d.items.map(q => h('div', { class: 'card click', onclick: () => go('m_qedit', { q }) }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, richText(q.text), h('p', { class: 'muted small' }, q.key + ' / ' + q.type)), h('span', { class: 'muted' }, '›')))));
 };
 SCREENS.m_qedit = async ({ q }) => {
   const isNew = !q; q = q || { key: '', text: '', display: 'Ответ: {answer}', type: 'text', choices: [] };
-  const key = h('input', { value: q.key, disabled: !isNew, maxlength: 40, placeholder: 'например: age' }), text = h('input', { value: q.text, maxlength: 500 }), disp = h('input', { value: q.display, maxlength: 500 });
+  const key = h('input', { value: q.key, disabled: !isNew, maxlength: 40, placeholder: 'например: age' }), text = h('textarea', { value: q.text, maxlength: 500 }), disp = h('textarea', { value: q.display, maxlength: 500 });
   const type = h('select', {}, [['text', 'Текст'], ['number', 'Число'], ['nick', 'Ник Minecraft'], ['choice', 'Выбор из вариантов']].map(([v, l]) => h('option', { value: v, selected: v === q.type || null }, l)));
   const ch = h('textarea', { placeholder: 'Каждый вариант с новой строки' }); ch.value = q.choices.join('\n');
   const chBox = h('div', {}, h('label', { class: 'f' }, 'Варианты'), ch); const sync = () => { chBox.hidden = type.value !== 'choice'; }; type.addEventListener('change', sync); sync();
   const save = h('button', { class: 'btn', onclick: e => busy(e.target, async () => { await api('m_q_save', { key: key.value.trim(), text: text.value, display: disp.value, type: type.value, choices: ch.value.split('\n') }); toast('Сохранено'); back(); }) }, 'Сохранить');
   const del = isNew ? null : h('button', { class: 'btn bad', onclick: e => busy(e.target, async () => { if (await confirmSheet('Удалить вопрос?', q.text, 'Удалить', 'bad')) { await api('m_q_delete', { key: q.key }); toast('Удалено'); back(); } }) }, 'Удалить');
-  return h('div', {}, topbar(), title(isNew ? 'Новый вопрос' : 'Вопрос'), h('label', { class: 'f' }, 'Ключ'), key, h('label', { class: 'f' }, 'Текст вопроса'), text,
-    h('label', { class: 'f' }, 'Как показывать (используйте {answer})'), disp, h('label', { class: 'f' }, 'Тип'), type, chBox, h('div', { class: 'row', style: 'margin-top:18px' }, save, del));
+  return h('div', {}, topbar(), title(isNew ? 'Новый вопрос' : 'Вопрос'), h('label', { class: 'f' }, 'Ключ'), key, h('label', { class: 'f' }, 'Текст вопроса'), editorToolbar(text), text,
+    h('label', { class: 'f' }, 'Как показывать (используйте {answer})'), editorToolbar(disp), disp, h('label', { class: 'f' }, 'Тип'), type, chBox, h('div', { class: 'row', style: 'margin-top:18px' }, save, del));
 };
 SCREENS.m_texts = async () => { const d = await api('m_texts');
   return h('div', {}, topbar(), title('Тексты бота'), d.items.map(t => h('div', { class: 'card click', onclick: () => go('m_tedit', { t }) }, h('h3', {}, t.title), h('p', { class: 'muted small ellipsis' }, t.text)))); };
 SCREENS.m_tedit = async ({ t }) => { const ta = h('textarea', { style: 'min-height:220px', maxlength: 3500 }); ta.value = t.text;
-  return h('div', {}, topbar(), title(t.title, 'Ключ: ' + t.key + '. Доступны подстановки {name}, {count} там, где они были раньше.'), ta,
+  return h('div', {}, topbar(), title(t.title, 'Ключ: ' + t.key + '. Поддерживаются HTML-теги b, i, u, code и a.'), editorToolbar(ta), ta,
     h('button', { class: 'btn block', style: 'margin-top:14px', onclick: e => busy(e.target, async () => { await api('m_text_save', { key: t.key, text: ta.value }); toast('Сохранено'); back(); }) }, 'Сохранить')); };
 SCREENS.m_templates = async () => { const d = await api('m_templates'), inp = h('textarea', { placeholder: 'Текст нового шаблона', maxlength: 1000, style: 'min-height:80px' });
   return h('div', {}, topbar(), title('Шаблоны отказа'), h('div', { class: 'card' }, inp, h('button', { class: 'btn block', style: 'margin-top:10px', onclick: e => busy(e.target, async () => { await api('m_tpl_add', { text: inp.value }); show(); }) }, 'Добавить')),
@@ -417,6 +455,14 @@ SCREENS.m_log = async ({ page }) => { page = page || 0; const d = await api('m_l
 
 /* ---------- boot ---------- */
 (async function boot() {
-  try { const m = await loadMe(); root(m.user.is_admin ? 'queue' : 'home'); }
-  catch (e) { $app.replaceChildren(appScreen(errorScreen(e))); }
+  try {
+    const m = await loadMe();
+    const prior = localStorage.getItem('lp_last_application_state');
+    if (!m.user.is_admin && (['applied','canceled_final'].includes(m.state) || (m.retry_available && prior !== 'created')) && prior !== m.state) {
+      const message = m.state === 'applied' ? 'Ваша заявка одобрена.' : (m.state === 'canceled_final' ? 'По вашей заявке вынесен окончательный отказ.' : 'Ваша заявка отклонена. Повторная подача уже доступна.');
+      setTimeout(() => sheet(close => [h('h3',{},m.state === 'applied' ? 'Заявка одобрена' : 'Решение по заявке'), h('p',{class:'muted pre'},message), h('button',{class:'btn block',onclick:()=>close(true)},'Понятно')]), 80);
+    }
+    if (!m.user.is_admin) localStorage.setItem('lp_last_application_state', m.state);
+    root(m.user.is_admin ? 'queue' : 'home');
+  } catch (e) { $app.replaceChildren(appScreen(errorScreen(e))); }
 })();

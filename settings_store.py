@@ -28,8 +28,11 @@ FIELDS: dict[str, dict] = {
     # --- Мини-приложение -----------------------------------------------------
     'miniapp.enabled': dict(tab='miniapp', kind='bool', label='Мини-приложение включено', default=False),
     'miniapp.url':     dict(tab='miniapp', kind='url', label='Публичный HTTPS-адрес (если не задан WEBAPP_URL)', default=''),
+    'review.lock_minutes': dict(tab='review', kind='int', label='Автоматически снимать блокировку заявки через минут', default=15, min=1, max=240),
+    'server.rules_url': dict(tab='server', kind='url', label='Ссылка на правила сервера', default=''),
     # --- Видео «О сервере» -------------------------------------------------
     'video.file':   dict(tab='video', kind='video', label='Видео', default=None),
+    'video.url':    dict(tab='video', kind='url', label='Прямая HTTPS-ссылка на видео для встроенного проигрывателя', default=''),
     # --- Триггеры в группе -----------------------------------------------
     'trg.enabled':      dict(tab='trg', kind='bool', label='Триггерные ответы', default=False),
     'trg.group_id':     dict(tab='trg', kind='chat_id', label='ID группы (target_group_id)', default=None),
@@ -51,6 +54,8 @@ TABS: dict[str, dict] = {
                     hint='Когда включено, пользователи работают с ботом только через мини-приложение (бот показывает одну кнопку «Открыть»). Админ-панель в боте остаётся. Нужен публичный HTTPS-адрес.'),
     'build': dict(title='Сборка', preview='build:open',
                   hint='Раздел «Сборка» в главном меню. Незаполненные ссылка и вложения скрываются.'),
+    'review': dict(title='Рассмотрение заявок', preview=None, hint='Заявка автоматически закрепляется за администратором при открытии и освобождается по тайм-ауту.'),
+    'server': dict(title='Сервер', preview='menu:server', hint='Ссылка на правила отображается в разделе «О сервере».'),
     'video': dict(title='Видео «О сервере»', preview='menu:server',
                   hint='Видео хранится как file_id, показывается только на экране «О сервере» и удаляется при выходе из него (при следующем открытии отправляется заново по file_id).'),
     'trg':   dict(title='Триггеры в группе',  preview=None,

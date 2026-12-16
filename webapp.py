@@ -151,7 +151,7 @@ async def me(uid, user, data):
 
 
 async def server(uid, user, data):
-    return {'text': H.get_text('server_info_text'), 'has_video': bool(S.video_for('server'))}
+    return {'text': H.get_text('server_info_text'), 'has_video': bool(S.video_for('server')), 'video_url': S.get('video.url') or '', 'rules_url': S.get('server.rules_url')}
 
 
 async def server_video(uid, user, data):
@@ -269,28 +269,49 @@ async def build_send(uid, user, data):
 
 # ------------------------------------------------------------------ admin endpoints
 def _card_row(r) -> dict:
-    return {'uid': r['user'], 'name': _name(r['user']), 'state': r['state'], 'created_at': r['created_at']}
+    return {'uid': r['user'], 'name': _name(r['user']), 'state': r['state'], 'created_at': r['created_at'], 'locked_by': (_name(r['locked_by']) if 'locked_by' in r.keys() and r['locked_by'] else None)}
 
 
 async def a_pending(uid, user, data):
+    expired = _expire_review_locks()
     rows = execute("SELECT user,state,created_at,locked_by FROM applications WHERE state='sended' ORDER BY created_at,id", all=True) or []
-    return {'items': [dict(_card_row(r), locked_by=(_name(r['locked_by']) if r['locked_by'] and r['locked_by'] != uid else None)) for r in rows]}
+    return {'items': [dict(_card_row(r), locked_by=(_name(r['locked_by']) if r['locked_by'] and r['locked_by'] != uid else None)) for r in rows], 'expired_count': len(expired)}
 
 
 async def a_search(uid, user, data):
-    q = _s(data, 'q', 64)
-    if q.isdigit():
-        rows = execute('SELECT user,state,created_at FROM applications WHERE user=? OR id=? ORDER BY id DESC', (int(q), int(q)), all=True)
+    expired = _expire_review_locks()
+    q = str(data.get('q') or '').strip()[:64]
+    if not q:
+        rows = execute('SELECT user,state,created_at,locked_by FROM applications ORDER BY created_at DESC,id DESC LIMIT 20', all=True)
+    elif q.isdigit():
+        rows = execute('SELECT user,state,created_at,locked_by FROM applications WHERE user=? OR id=? ORDER BY id DESC', (int(q), int(q)), all=True)
     elif q.startswith('@'):
-        rows = execute('SELECT user,state,created_at FROM applications WHERE tag=? ORDER BY id DESC', (q[1:],), all=True)
+        rows = execute('SELECT user,state,created_at,locked_by FROM applications WHERE tag=? ORDER BY id DESC', (q[1:],), all=True)
     else:
         safe = q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
-        rows = execute("SELECT user,state,created_at FROM applications WHERE tag LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 50", ('%' + safe + '%',), all=True)
-    return {'items': [_card_row(r) for r in rows or []]}
+        rows = execute("SELECT user,state,created_at,locked_by FROM applications WHERE tag LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 50", ('%' + safe + '%',), all=True)
+    return {'items': [_card_row(r) for r in rows or []], 'expired_count': len(expired)}
+
+
+def _expire_review_locks():
+    try: minutes=max(1,min(240,int(S.get('review.lock_minutes'))))
+    except Exception: minutes=15
+    cutoff=(datetime.now(timezone.utc).timestamp()-minutes*60)
+    rows=execute("SELECT user,locked_by,locked_at FROM applications WHERE state='sended' AND locked_by IS NOT NULL AND locked_at IS NOT NULL",all=True) or []
+    expired=[]
+    for r in rows:
+        try:
+            stamp=datetime.fromisoformat(str(r['locked_at']).replace('Z','+00:00')).timestamp()
+            if stamp < cutoff: expired.append(int(r['user']))
+        except Exception: expired.append(int(r['user']))
+    for target in expired:
+        execute("UPDATE applications SET locked_by=NULL,locked_at=NULL WHERE user=? AND state='sended'",(target,))
+    return expired
 
 
 async def a_card(uid, user, data):
     target = _uid_arg(data)
+    expired = _expire_review_locks()
     r = _app(target)
     if not r:
         raise ApiError('Заявка не найдена', 'not_found', 404)
@@ -300,10 +321,22 @@ async def a_card(uid, user, data):
         answers = {}
     reviewer, at = H.reviewer_for_application(r)
     lock = r['locked_by']
+    if r['state'] == 'sended':
+        ok, owner = H.lock_app(target, uid)
+        if not ok:
+            raise ApiError(f'Заявку сейчас рассматривает {_name(owner)}. Она автоматически освободится по тайм-ауту.', 'locked', 409)
+        r = _app(target)
+        lock = r['locked_by']
     blacklisted = bool(execute('SELECT 1 FROM blacklist WHERE user_id=?', (target,), one=True))
+    try: lock_minutes=max(1,min(240,int(S.get('review.lock_minutes'))))
+    except Exception: lock_minutes=15
+    lock_expires_at=None
+    if r['state']=='sended' and r['locked_at']:
+        try: lock_expires_at=(datetime.fromisoformat(str(r['locked_at']).replace('Z','+00:00')).timestamp()+lock_minutes*60)*1000
+        except Exception: pass
     return {'uid': target, 'name': _name(target), 'username': r['tag'], 'state': r['state'], 'comment': r['comment'], 'blacklisted': blacklisted,
             'reviewer': _name(reviewer) if reviewer else None, 'reviewed_at': at, 'created_at': r['created_at'],
-            'locked_by': _name(lock) if lock and lock != uid else None,
+            'locked_by': _name(lock) if lock and lock != uid else None, 'lock_expired': target in expired, 'lock_expires_at': lock_expires_at,
             'answers': [{'q': q['question_text'], 'a': str(answers.get(q['question_key'], 'Не заполнено'))} for q in _questions()]}
 
 
@@ -393,11 +426,26 @@ async def m_settings(uid, user, data):
     rc = execute('SELECT is_enabled FROM rcon_settings ORDER BY id LIMIT 1', one=True)
     return {'applications_open': _applications_open(),
             'invite': {'chat_id': inv.get('chat_id'), 'enabled': inv['enabled'], 'auto': inv['auto']},
-            'rcon_enabled': bool(rc['is_enabled']) if rc else False}
+            'rcon_enabled': bool(rc['is_enabled']) if rc else False,
+            'lock_minutes': int(S.get('review.lock_minutes')), 'rules_url': S.get('server.rules_url') or ''}
 
 
 async def m_set(uid, user, data):
-    key, value = data.get('key'), bool(data.get('value'))
+    key = data.get('key')
+    if key == 'review_lock_minutes':
+        try: minutes=int(data.get('value'))
+        except (TypeError,ValueError): raise ApiError('Укажите число минут')
+        if not 1 <= minutes <= 240: raise ApiError('Допустимо от 1 до 240 минут')
+        S.put('review.lock_minutes', minutes, uid)
+        H.log_admin_action(uid, 'изменил тайм-аут рассмотрения', None, f'{minutes} мин.')
+        return await m_settings(uid,user,data)
+    if key == 'rules_url':
+        value=str(data.get('value') or '').strip()
+        if value and not value.startswith(('https://','http://','tg://')): raise ApiError('Укажите корректную ссылку')
+        S.put('server.rules_url', value, uid)
+        H.log_admin_action(uid, 'изменил ссылку на правила')
+        return await m_settings(uid,user,data)
+    value = bool(data.get('value'))
     if key == 'applications_open':
         execute('UPDATE applications_settings SET is_open=?,updated_by=?', (int(value), uid))
         H.log_admin_action(uid, 'изменил приём заявок', None, 'открыл' if value else 'закрыл')
@@ -415,6 +463,43 @@ async def m_set(uid, user, data):
     return await m_settings(uid, user, data)
 
 
+async def m_feature_settings(uid, user, data):
+    groups={}
+    for key, spec in S.FIELDS.items():
+        kind=spec.get('kind')
+        if kind in ('files','mrpack','video'):
+            continue
+        tab=spec.get('tab','other')
+        groups.setdefault(tab, {'title': S.TABS.get(tab,{}).get('title',tab), 'items':[]})
+        groups[tab]['items'].append({'key':key,'label':spec.get('label',key),'kind':kind,'value':S.get(key),'choices':spec.get('choices') or {},'min':spec.get('min'),'max':spec.get('max')})
+    return {'groups':list(groups.values())}
+
+
+async def m_feature_save(uid, user, data):
+    key=_s(data,'key',100)
+    if key not in S.FIELDS: raise ApiError('Неизвестная настройка')
+    spec=S.FIELDS[key]; kind=spec.get('kind'); value=data.get('value')
+    if kind=='bool': value=bool(value)
+    elif kind=='int':
+        try: value=int(value)
+        except (TypeError,ValueError): raise ApiError('Укажите целое число')
+        if value<int(spec.get('min',-1000000)) or value>int(spec.get('max',1000000)): raise ApiError('Значение вне допустимого диапазона')
+    elif kind=='lines':
+        value=value if isinstance(value,list) else str(value or '').splitlines()
+        value=[str(x).strip() for x in value if str(x).strip()][:100]
+    elif kind=='choice':
+        if value not in (spec.get('choices') or {}): raise ApiError('Недопустимый вариант')
+    else:
+        value=str(value or '').strip()
+        if len(value)>3500: raise ApiError('Слишком длинное значение')
+        if kind=='url' and value:
+            ok, normalized, error=S.validate_url(value)
+            if not ok: raise ApiError(error)
+            value=normalized
+    S.put(key,value,uid); H.log_admin_action(uid,'изменил настройку',None,key)
+    return await m_feature_settings(uid,user,data)
+
+
 async def m_questions(uid, user, data):
     return {'items': [{'key': q['question_key'], 'text': q['question_text'], 'display': q['display_text'],
                        'type': (q['question_type'] or 'text').strip().lower(), 'choices': _choices(q['choices'])} for q in _questions()]}
@@ -428,6 +513,7 @@ async def m_q_save(uid, user, data):
     if typ not in ('text', 'number', 'nick', 'choice'):
         raise ApiError('Неизвестный тип вопроса')
     text, display = _s(data, 'text', 500), _s(data, 'display', 500)
+    text, display = H.safe_rich_html(text), H.safe_rich_html(display)
     choices = None
     if typ == 'choice':
         raw = data.get('choices') or []
@@ -458,6 +544,7 @@ async def m_texts(uid, user, data):
 
 async def m_text_save(uid, user, data):
     key, text = _s(data, 'key', 80), _s(data, 'text')
+    text = H.safe_rich_html(text)
     if not execute('UPDATE texts SET text_content=? WHERE text_key=?', (text, key)):
         raise ApiError('Текст не найден', 'not_found', 404)
     H.log_admin_action(uid, 'изменил текст бота', None, key)
@@ -560,6 +647,7 @@ ROUTES = {
     'a_lock': (a_lock, 'admin'), 'a_approve': (a_approve, 'admin'), 'a_decline': (a_decline, 'admin'),
     'a_retry': (a_retry, 'admin'), 'a_resend': (a_resend, 'admin'),
     'm_settings': (m_settings, 'main'), 'm_set': (m_set, 'main'),
+    'm_feature_settings': (m_feature_settings, 'main'), 'm_feature_save': (m_feature_save, 'main'),
     'm_questions': (m_questions, 'main'), 'm_q_save': (m_q_save, 'main'), 'm_q_delete': (m_q_delete, 'main'),
     'm_texts': (m_texts, 'main'), 'm_text_save': (m_text_save, 'main'),
     'm_admins': (m_admins, 'main'), 'm_admin_add': (m_admin_add, 'main'), 'm_admin_remove': (m_admin_remove, 'main'),

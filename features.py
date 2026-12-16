@@ -563,6 +563,14 @@ async def handle_reaction(event: MessageReactionUpdated, bot: Bot) -> str:
             S.revert_mark(chat_id, message_id, False, None)
             log.exception('could not add mark: chat=%s message=%s', chat_id, message_id)
             return 'edit-failed'
+        try:
+            app = execute('SELECT answers FROM applications WHERE user=?', (int(row['user_id']),), one=True)
+            answers = __import__('json').loads(app['answers'] or '{}') if app else {}
+            nick = str(answers.get('nick') or '').strip()
+            if nick:
+                await bot.send_message(int(row['user_id']), f'Вас добавили в вайтлист: <b>{html.escape(nick)}</b>', parse_mode='HTML')
+        except Exception:
+            log.exception('could not notify user about whitelist mark: user=%s', row['user_id'])
         log.info('nick notice marked: chat=%s message=%s admin=%s', chat_id, message_id, user.id)
         return 'marked'
     if S.get('mark.unmark') and S.claim_unmark(chat_id, message_id, user.id):

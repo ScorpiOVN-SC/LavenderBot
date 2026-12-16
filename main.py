@@ -242,6 +242,25 @@ def get_text(key:str,**values):
     for k,v in values.items(): val=val.replace('{'+k+'}',str(v))
     return val
 
+
+def safe_rich_html(value:str)->str:
+    """Allow a small Telegram HTML formatting subset; remove all other tags/attributes."""
+    value=str(value or '')
+    value=re.sub(r'<(?!/?(?:b|strong|i|em|u|s|del|code|pre|a|br)(?:\s|>|/))[^>]*>', '', value, flags=re.I)
+    def clean_anchor(match):
+        href=match.group(1) or ''
+        if not href.startswith(('https://','http://','tg://')): return '<a>'
+        return f'<a href="{html.escape(href, quote=True)}">'
+    value=re.sub(r'<a\s+href=["\']([^"\']*)["\']\s*>', clean_anchor, value, flags=re.I)
+    value=re.sub(r'<(b|strong|i|em|u|s|del|code|pre|br)(?:\s+[^>]*)?>', lambda m: '<'+m.group(1).lower()+('>' if m.group(1).lower()!='br' else '/>'), value, flags=re.I)
+    value=re.sub(r'</(b|strong|i|em|u|s|del|code|pre|a)\s*>', lambda m: '</'+m.group(1).lower()+'>', value, flags=re.I)
+    return value
+
+def format_display_html(template:str, answer)->str:
+    marker='LPANSWERPLACEHOLDER'
+    safe=safe_rich_html(str(template or '').replace('{answer}', marker))
+    return safe.replace(marker, html.escape(str(answer)))
+
 def app_status(uid:int)->str:
     r=app_row(uid); return r['state'] if r else 'created'
 def save_history(uid:int,tag:str|None,status:str,comment:str|None,answers:str|None,admin:int|None):
@@ -255,7 +274,10 @@ def log_admin_action(admin_id:int, action:str, target_id:int|None=None, details:
         log.exception('Could not write admin action log: admin_id=%s action=%s',admin_id,action)
 
 def lock_app(uid:int,admin_id:int)->tuple[bool,int|None]:
-    now=datetime.now(timezone.utc); stale=(now-timedelta(minutes=5)).isoformat()
+    now=datetime.now(timezone.utc)
+    try: lock_minutes=max(1,min(240,int(settings_store.get('review.lock_minutes'))))
+    except Exception: lock_minutes=15
+    stale=(now-timedelta(minutes=lock_minutes)).isoformat()
     with transaction(immediate=True) as c:
         row=c.execute('SELECT locked_by,locked_at FROM applications WHERE user=?',(uid,)).fetchone()
         if not row: return False,None
@@ -411,7 +433,7 @@ async def show_app_question(bot,chat,uid,state):
         await set_input(state,'application_answer',key,typ,'application_question',{'index':idx,'field':key})
     rows.append([('← Назад','app:back')])
     progress=f'Вопрос {idx+1}/{len(qs)} | тип: {typ}'
-    prompt=f'<b>{esc(progress)}</b>\n\n{esc(q["question_text"])}'
+    prompt=f'<b>{esc(progress)}</b>\n\n{safe_rich_html(q["question_text"])}'
     if current not in (None,''): prompt+='\nТекущий ответ: '+esc(str(current))
     if typ!='choice': prompt+='\n\nВведите ответ отдельным сообщением. Сообщение будет удалено после обработки.'
     await safe_edit(bot,chat,uid,prompt,kb(rows),state)
@@ -421,7 +443,7 @@ async def show_app_preview(bot,chat,uid,state):
     lines=['<b>Предпросмотр заявки</b>']
     for q in qs:
         value=answers.get(q['question_key'],'Не заполнено')
-        lines.append(esc(q['display_text'].replace('{answer}',str(value))))
+        lines.append(format_display_html(q['display_text'], value))
     await state.set_state(None); await state.update_data(input_context=None)
     preview_rows=[[('Отправить','app:submit')],[('← Назад','app:back'),('Отменить заявку','app:cancel')]]
     await safe_edit(bot,chat,uid,'\n\n'.join(lines),kb_with_profile(preview_rows, uid),state)
@@ -644,6 +666,11 @@ async def show_search_results(bot,chat,uid,state,query,page=0):
     await safe_edit(bot,chat,uid,f'<b>Результаты поиска</b>\nЗапрос: {esc(q)}\nНайдено: {len(items)}',kb(rows),state)
 async def show_application_card(bot,chat,uid,state,target):
     r=app_row(target)
+    if r and r['state']=='sended':
+        ok,owner=lock_app(target,uid)
+        if not ok:
+            return await safe_edit(bot,chat,uid,f'Заявка сейчас рассматривается администратором <code>{owner}</code>. Она автоматически освободится по тайм-ауту.',kb(nav('app:search')),state)
+        r=app_row(target)
     if not r: return await safe_edit(bot,chat,uid,'Заявка не найдена.',kb(nav('app:review:0')),state)
     answers=json.loads(r['answers'] or '{}')
     if r['state']=='sended': await state.update_data(current_review_uid=target)
@@ -653,10 +680,10 @@ async def show_application_card(bot,chat,uid,state,target):
         lines.append(f'Рассмотрел: {user_mention(reviewer,admin_label(reviewer))}')
         if reviewed_at: lines.append(f'Дата решения: {esc(reviewed_at)}')
     for key,q,display in qs:
-        lines.append(esc(display.replace('{answer}',str(answers.get(key,'Не заполнено')))))
+        lines.append(format_display_html(display, answers.get(key,'Не заполнено'))) 
     lock=r['locked_by']; rows=[]
     if lock and lock!=uid: lines.append(f'\n[!] Заблокировано администратором <code>{lock}</code>')
-    elif r['state']=='sended': rows=[[('Одобрить','app:approve:'+str(target)),('Отклонить','app:decline:'+str(target))],[('Заблокировать','app:lock:'+str(target)),('Пропустить','app:skipreview')]]
+    elif r['state']=='sended': rows=[[('Одобрить','app:approve:'+str(target)),('Отклонить','app:decline:'+str(target))],[('Пропустить','app:skipreview')]]
     elif r['state']=='applied': rows=[[('Повторно отправить ссылку','app:resend:'+str(target))]]
     elif r['state']=='canceled' and not execute('SELECT 1 FROM blacklist WHERE user_id=?',(target,),one=True): rows=[[('Дать ещё одну попытку','app:retry:'+str(target))]]
     markup=kb_with_profile(rows+nav('app:search'), target)
@@ -767,7 +794,7 @@ async def send_approved_to_group(bot:Bot,target:int,admin_id:int):
     if not r: return
     answers=json.loads(r['answers'] or '{}')
     lines=[f'Пользователь: {user_mention(target)}',f'ID: <code>{target}</code>',f'Одобрил: {user_mention(admin_id,admin_label(admin_id))}',f'Время: {datetime.now(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")}']
-    for key,_,display in questions(): lines.append(esc(display.replace('{answer}',str(answers.get(key,'Не заполнено')))))
+    for key,_,display in questions(): lines.append(format_display_html(display, answers.get(key,'Не заполнено'))) 
     try: await bot.send_message(APPROVED_GROUP_ID,strip_emoji('\n\n'.join(lines)),message_thread_id=APPROVED_TOPIC_ID or None,parse_mode=ParseMode.HTML,disable_notification=True)
     except Exception: log.exception('approved group notification failed')
 
@@ -872,7 +899,11 @@ async def refresh_admin_pending_notice(bot:Bot, admin_id:int|None=None, latest_t
             execute('INSERT INTO admin_pending_notices(admin_id,message_id) VALUES(?,NULL) ON CONFLICT(admin_id) DO UPDATE SET message_id=NULL,updated_at=CURRENT_TIMESTAMP',(recipient,))
             continue
         text=pending_word(count)
-        markup=kb([[('Открыть заявки','app:review:0')]])
+        if settings_store.miniapp_active():
+            from aiogram.types import WebAppInfo
+            markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text='Открыть заявки',web_app=WebAppInfo(url=settings_store.miniapp_url()))]])
+        else:
+            markup=kb([[('Открыть заявки','app:review:0')]])
         if latest_target:
             markup.inline_keyboard.append([profile_button(latest_target)])
         if message_id:
@@ -1548,7 +1579,7 @@ def bind_webapp(bot:Bot):
         except Exception: log.warning('could not notify %s',uid)
     async def send_item(uid,item):
         return await features._send_by_kind(bot,uid,item.get('type','document'),item['file_id'],item)
-    webapp.bind(person_name=person_name,get_text=get_text,reviewer_for_application=reviewer_for_application,send_item=send_item,
+    webapp.bind(person_name=person_name,get_text=get_text,reviewer_for_application=reviewer_for_application,send_item=send_item,safe_rich_html=safe_rich_html,
         is_chat_member=is_member,notify_new_application=lambda uid:notify_new_application(bot,uid),
         user_invite_link=lambda uid,regenerate=False:user_invite_link(bot,uid,regenerate),
         approve_application=lambda target,admin:approve_application(bot,target,admin),lock_app=lock_app,save_history=save_history,
@@ -1558,12 +1589,32 @@ def bind_webapp(bot:Bot):
 
 features.bind(on_settings_changed=on_settings_changed,safe_edit=safe_edit,esc=esc,strip_emoji=strip_emoji,set_input=set_input,push_screen=push_screen,log_admin_action=log_admin_action,denied=denied,delete_input=delete_input,get_session=get_session,get_text=get_text,home=home)
 
+
+async def review_lock_cleanup_loop():
+    """Release abandoned review locks independently of admin page refreshes."""
+    while True:
+        try:
+            await asyncio.sleep(30)
+            try: minutes=max(1,min(240,int(settings_store.get('review.lock_minutes'))))
+            except Exception: minutes=15
+            cutoff=(datetime.now(timezone.utc)-timedelta(minutes=minutes)).isoformat()
+            rows=execute("SELECT user FROM applications WHERE state='sended' AND locked_by IS NOT NULL AND locked_at IS NOT NULL AND locked_at<?",(cutoff,),all=True) or []
+            if rows:
+                with transaction(immediate=True) as c:
+                    c.execute("UPDATE applications SET locked_by=NULL,locked_at=NULL WHERE state='sended' AND locked_at<?",(cutoff,))
+                log.info('Automatically released %s stale application review locks',len(rows))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception('review lock cleanup failed')
+
 async def main():
     if not TOKEN: raise RuntimeError('Не задан API_TOKEN')
     db.init_db(); db.backup_database()
     bot=Bot(TOKEN,session=AiohttpSession(timeout=30))
     bind_webapp(bot)
     web_runner=None
+    lock_cleanup_task=asyncio.create_task(review_lock_cleanup_loop())
     try:
         web_runner=await webapp.start_server(TOKEN,os.getenv('WEBAPP_HOST','0.0.0.0'),int(os.getenv('WEBAPP_PORT','8080')))
     except Exception: log.exception('Mini App server failed to start; the bot continues without it')
@@ -1574,6 +1625,9 @@ async def main():
     try:
         await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
+        lock_cleanup_task.cancel()
+        try: await lock_cleanup_task
+        except asyncio.CancelledError: pass
         if web_runner is not None:
             try: await web_runner.cleanup()
             except Exception: log.exception('Mini App server shutdown failed')
