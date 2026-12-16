@@ -28,7 +28,7 @@ import db
 from db import execute, transaction
 import auth, invites
 from spam import check_spam
-from validation import validate_answer, validate_application_answers
+from validation import validate_answer, validate_application_answers, normalize_choices
 import navigation, screens, rcon, features, webapp
 import settings_store
 from types import SimpleNamespace
@@ -117,9 +117,11 @@ def pager(page:int,total_items:int,size:int,namespace:str)->list[tuple[str,str]]
     pages=max(1,(total_items+size-1)//size)
     page=max(0,min(int(page),pages-1))
     if pages<=1: return []
-    prev_cb=f'{namespace}:page:{page-1}' if page>0 else 'noop'
-    next_cb=f'{namespace}:page:{page+1}' if page+1<pages else 'noop'
-    return [('<' if page>0 else '•',prev_cb),(f'{page+1}/{pages}','noop'),('>' if page+1<pages else '•',next_cb)]
+    row=[]
+    if page>0: row.append(('←',f'{namespace}:page:{page-1}'))
+    row.append((f'{page+1}/{pages}','noop'))
+    if page+1<pages: row.append(('→',f'{namespace}:page:{page+1}'))
+    return row
 
 def touch_user(user):
     if not user: return
@@ -307,7 +309,7 @@ async def show_questions_menu(bot,chat,uid,state,page=0):
 async def show_texts_menu(bot,chat,uid,state,page=0):
     if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
     items=execute('SELECT text_key,description FROM texts ORDER BY text_key',all=True) or []; size=8; pages=max(1,(len(items)+size-1)//size); page=max(0,min(int(page),pages-1))
-    rows=[[(f"{r['description'] or r['text_key']} · {r['text_key']}"[:42],f'txt:item:{r["text_key"]}')] for r in items[page*size:(page+1)*size]]
+    rows=[[(f"{r['description'] or r['text_key']} | {r['text_key']}"[:42],f'txt:item:{r["text_key"]}')] for r in items[page*size:(page+1)*size]]
     rows.append([('Изменить формат','txt:format')])
     pg=pager(page,len(items),size,'txt')
     if pg: rows.append(pg)
@@ -339,7 +341,7 @@ async def show_blacklist(bot,chat,uid,state,page=0):
 async def show_templates(bot,chat,uid,state,page=0):
     if not auth.is_main_admin(uid): return await denied(bot,chat,uid,state)
     items=execute('SELECT id,template_text FROM decline_templates ORDER BY id DESC',all=True) or []; size=6; pages=max(1,(len(items)+size-1)//size); page=max(0,min(int(page),pages-1))
-    rows=[[(f"#{r['id']} · {r['template_text'][:32]}",f'tpl:item:{r["id"]}')] for r in items[page*size:(page+1)*size]]
+    rows=[[(f"#{r['id']} — {r['template_text'][:32]}",f'tpl:item:{r["id"]}')] for r in items[page*size:(page+1)*size]]
     rows.append([('Добавить','tpl:add')])
     pg=pager(page,len(items),size,'tpl')
     if pg: rows.append(pg)
@@ -369,9 +371,11 @@ async def show_recent_actions(bot,chat,uid,state,page=0):
         body='<b>Недавние действия</b>\n\n'+'\n\n'.join(entries)
     buttons=[]
     if pages>1:
-        buttons.append([('<' if page>0 else '•',f'ownerlog:page:{max(0,page-1)}'),
-                        (f'{page+1}/{pages}','noop'),
-                        ('>' if page+1<pages else '•',f'ownerlog:page:{min(pages-1,page+1)}')])
+        pager_buttons=[]
+        if page>0: pager_buttons.append(('←',f'ownerlog:page:{page-1}'))
+        pager_buttons.append((f'{page+1}/{pages}','noop'))
+        if page+1<pages: pager_buttons.append(('→',f'ownerlog:page:{page+1}'))
+        buttons.append(pager_buttons)
     buttons+=nav()
     return await safe_edit(bot,chat,uid,body,kb(buttons),state)
 
@@ -395,12 +399,11 @@ async def denied(bot,chat,uid,state): await safe_edit(bot,chat,uid,'Недост
 async def show_app_question(bot,chat,uid,state):
     d=await state.get_data(); idx=max(0,int(d.get('app_index',0))); qs=question_rows()
     if idx>=len(qs): return await show_app_preview(bot,chat,uid,state)
-    q=qs[idx]; key=q['question_key']; typ=q['question_type'] or 'text'
+    q=qs[idx]; key=q['question_key']; typ=(q['question_type'] or 'text').strip().lower()
     answers=d.get('app_answers',{}) or {}; current=answers.get(key)
     rows=[]
     if typ=='choice':
-        try: choices=json.loads(q['choices'] or '[]')
-        except Exception: choices=[]
+        choices=normalize_choices(q['choices'])
         for i in range(0,len(choices),2):
             rows.append([(str(choices[j])[:55],f'app:ans:{key}:{j}') for j in range(i,min(i+2,len(choices)))])
         await state.set_state(None); await state.update_data(input_context=None)
@@ -463,7 +466,7 @@ async def handle_input(message:Message,state:FSMContext):
         index=int(payload.get('index',data.get('app_index',0))); qs=question_rows()
         if not 0 <= index < len(qs):
             await delete_input(message); return await show_app_question(message.bot,message.chat.id,uid,state)
-        q=qs[index]; ok,val,error=validate_answer(q['question_type'] or 'text',message.text or '',q['choices'])
+        q=qs[index]; ok,val,error=validate_answer((q['question_type'] or 'text').strip().lower(),message.text or '',q['choices'])
         log.info('validate %s: %s (%s)',q['question_key'],ok,error)
     else:
         ok,val,error=valid_input(kind,message.text or '')
@@ -511,7 +514,7 @@ async def handle_input(message:Message,state:FSMContext):
             if len(choices)>50 or any(len(x)>64 for x in choices): raise ValueError('Максимум 50 вариантов, длина каждого — до 64 символов.')
             d=await state.get_data(); draft=d.get('draft_question',{})
             draft['choices']=choices; await state.update_data(draft_question=draft)
-            preview='\n'.join(f'• {esc(x)}' for x in choices)
+            preview='\n'.join(esc(x) for x in choices)
             await state.set_state(None); await delete_input(message)
             return await safe_edit(message.bot,message.chat.id,uid,f'<b>Предпросмотр вариантов</b>\n{preview}',kb([[('Сохранить','q:saveadd'),('← Назад','q:editchoices')]]),state)
         if action=='question_edit_choices':
@@ -594,7 +597,7 @@ async def show_question_item(bot,chat,uid,state,key):
     r=execute('SELECT * FROM questions WHERE question_key=?',(key,),one=True)
     if not r: return await show_questions_menu(bot,chat,uid,state)
     rows=[[('Изменить вопрос','q:edittext:'+key),('Изменить вывод','q:editdisplay:'+key)],[('Тип вопроса','q:edittype:'+key)],[('Удалить','q:delete:'+key)]]+nav()
-    typ=r['question_type'] or 'text'; choices=r['choices'] or '[]'
+    typ=(r['question_type'] or 'text').strip().lower(); choices=r['choices'] or '[]'
     await safe_edit(bot,chat,uid,f'<b>{esc(r["question_key"])}</b>\nТип: {esc(typ)}\nВарианты: {esc(choices)}\n\nВопрос: {esc(r["question_text"])}\n\nОтображение: {esc(r["display_text"])}',kb(rows),state)
 async def show_text_item(bot,chat,uid,state,key):
     r=execute('SELECT text_key,text_content,parse_mode,description FROM texts WHERE text_key=?',(key,),one=True)
@@ -655,7 +658,7 @@ async def show_application_card(bot,chat,uid,state,target):
     if lock and lock!=uid: lines.append(f'\n[!] Заблокировано администратором <code>{lock}</code>')
     elif r['state']=='sended': rows=[[('Одобрить','app:approve:'+str(target)),('Отклонить','app:decline:'+str(target))],[('Заблокировать','app:lock:'+str(target)),('Пропустить','app:skipreview')]]
     elif r['state']=='applied': rows=[[('Повторно отправить ссылку','app:resend:'+str(target))]]
-    elif r['state']=='canceled': rows=[[('Дать ещё одну попытку','app:retry:'+str(target))]]
+    elif r['state']=='canceled' and not execute('SELECT 1 FROM blacklist WHERE user_id=?',(target,),one=True): rows=[[('Дать ещё одну попытку','app:retry:'+str(target))]]
     markup=kb_with_profile(rows+nav('app:search'), target)
     await safe_edit(bot,chat,uid,'\n\n'.join(lines),markup,state)
 async def review_next(bot,chat,uid,state):
@@ -670,17 +673,20 @@ async def finish_decline(bot,chat,uid,state,target,reason,final=False):
     r=app_row(target)
     if not r or r['state']!='sended': return await safe_edit(bot,chat,uid,'Заявка уже обработана или не найдена.',kb(nav()),state)
     if r['locked_by'] not in (None,uid): return await safe_edit(bot,chat,uid,'[!] Заявку удерживает другой администратор.',kb(nav()),state)
-    save_status='canceled_final' if final else 'canceled'
+    history_status='canceled_final' if final else 'canceled'
+    current_state='canceled_final' if final else 'created'
     with transaction(immediate=True) as c:
-        c.execute('UPDATE applications SET state=?,comment=?,reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL WHERE user=? AND state=\'sended\' AND (locked_by IS NULL OR locked_by=?)',(save_status,reason,uid,datetime.now(timezone.utc).isoformat(),target,uid))
-        if c.total_changes==0: raise ValueError('Заявка уже была обработана.')
-    save_history(target,r['tag'],save_status,reason,r['answers'],uid)
-    log_admin_action(uid,'окончательно отклонил заявку' if final else 'отклонил заявку',target,reason)
+        cur=c.execute("UPDATE applications SET state=?,comment=?,answers=CASE WHEN ?='created' THEN '{}' ELSE answers END,reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL WHERE user=? AND state='sended' AND (locked_by IS NULL OR locked_by=?)",(current_state,reason,current_state,uid,datetime.now(timezone.utc).isoformat(),target,uid))
+        if cur.rowcount!=1: raise ValueError('Заявка уже была обработана.')
+    save_history(target,r['tag'],history_status,reason,r['answers'],uid)
+    log_admin_action(uid,'окончательно отклонил заявку' if final else 'отклонил заявку и автоматически открыл повторную подачу',target,reason)
     await refresh_admin_pending_notice(bot)
     await navigation.back(state)
     await navigation.back(state)
-    try: await bot.send_message(target,strip_emoji(('Окончательный отказ: ' if final else 'Заявка отклонена: ')+esc(reason)),parse_mode=ParseMode.HTML)
+    notice=('Окончательный отказ: ' if final else 'Заявка отклонена. Повторная подача уже доступна; заполните анкету заново. Причина: ')+esc(reason)
+    try: await bot.send_message(target,strip_emoji(notice),parse_mode=ParseMode.HTML)
     except Exception: pass
+    if not final: await send_fresh_menu(bot,target)
     await review_next(bot,chat,uid,state)
 
 async def send_fresh_menu(bot:Bot,uid:int):
@@ -714,6 +720,8 @@ async def user_invite_link(bot:Bot,uid:int,regenerate:bool=False)->str|None:
 async def approve_application(bot:Bot,target:int,admin_id:int)->tuple[bool,str|None]:
     """Persist approval first; RCON failures never roll back the application decision."""
     if not auth.is_admin(admin_id): raise PermissionError('Недостаточно прав')
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?',(target,),one=True):
+        return False, 'Пользователь находится в чёрном списке. Сначала снимите ограничение.'
     row=app_row(target)
     if not row or row['state']!='sended' or row['locked_by'] not in (None,admin_id):
         return False, 'Заявка уже обработана или занята.'
@@ -930,7 +938,8 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if p[1]=='closed': return await safe_edit(bot,chat,uid,esc(get_text('applications_closed_text')),kb(nav()),state)
         if p[1]=='status':
             r=app_row(uid); status=r['state'] if r else 'created'; reason=r['comment'] if r else None
-            label={'created':'Заявка не отправлена','sended':'Заявка рассматривается','applied':'Заявка одобрена','canceled':'Заявка отклонена. Можно обратиться к администрации.','canceled_final':'Получен окончательный отказ.'}.get(status,status)
+            blocked=bool(execute('SELECT 1 FROM blacklist WHERE user_id=?',(uid,),one=True))
+            label='Подача заявки недоступна. Пользователь находится в чёрном списке.' if blocked else {'created':'Заявка не отправлена','sended':'Заявка рассматривается','applied':'Заявка одобрена','canceled':'Заявка отклонена. Можно обратиться к администрации.','canceled_final':'Получен окончательный отказ.'}.get(status,status)
             details=[f'<b>Информация о заявке</b>',esc(label)]
             if r:
                 reviewer,reviewed_at=reviewer_for_application(r)
@@ -948,6 +957,8 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if action=='start':
             if await user_is_chat_member(bot,uid,state):
                 return await show_already_member(bot,chat,uid,state)
+            if execute('SELECT 1 FROM blacklist WHERE user_id=?',(uid,),one=True):
+                return await safe_edit(bot,chat,uid,'Подача заявки недоступна. Обратитесь к администрации.',kb(nav()),state)
             setting=execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)
             if setting and not setting['is_open']:
                 return await safe_edit(bot,chat,uid,esc(get_text('applications_closed_text')),kb(nav()),state)
@@ -960,7 +971,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             qs=question_rows()
             if not qs:
                 return await safe_edit(bot,chat,uid,'Анкета пока не настроена. Попробуйте позже.',kb(nav()),state)
-            try: saved=json.loads(current['answers'] or '{}') if current else {}
+            try: saved=json.loads(current['answers'] or '{}') if current and current['state']!='canceled' else {}
             except (TypeError,ValueError): saved={}
             await state.update_data(app_index=0,app_answers=saved,is_admin=False)
             await state.set_state(None); await state.update_data(input_context=None)
@@ -969,6 +980,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if action=='resume': return await show_app_question(bot,chat,uid,state)
         if action=='ans':
             # This callback is scoped to the private chat owner (chat == uid).
+            if execute('SELECT 1 FROM blacklist WHERE user_id=?',(uid,),one=True): return await safe_edit(bot,chat,uid,'Подача заявки недоступна. Обратитесь к администрации.',kb(nav()),state)
             if len(p)!=4: return
             key=p[2]
             if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,39}',key) or not p[3].isdigit(): return
@@ -977,8 +989,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             app=app_row(uid)
             if not app or app['state'] not in ('created','canceled'): return
             q=next((x for x in qs if x['question_key']==key),None)
-            if not q or (q['question_type'] or 'text')!='choice': return
-            try: choices=json.loads(q['choices'] or '[]'); choice=choices[int(p[3])]
+            if not q or (q['question_type'] or 'text').strip().lower()!='choice': return
+            choices=normalize_choices(q['choices'])
+            try: choice=choices[int(p[3])]
             except (ValueError,IndexError,TypeError): return await show_app_question(bot,chat,uid,state)
             ok,value,error=validate_answer('choice',choice,choices); log.info('validate %s: %s (%s)',key,ok,error)
             if not ok: return await show_app_question(bot,chat,uid,state)
@@ -999,13 +1012,14 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             await state.clear(); await navigation.reset(state,'main_menu'); await state.update_data(is_admin=False)
             return await home(bot,chat,uid,state)
         if action=='submit':
+            if execute('SELECT 1 FROM blacklist WHERE user_id=?',(uid,),one=True): return await safe_edit(bot,chat,uid,'Подача заявки недоступна. Обратитесь к администрации.',kb(nav()),state)
             current_app=app_row(uid)
             if not current_app or current_app['state'] not in ('created','canceled'): return await safe_edit(bot,chat,uid,'Заявка сейчас недоступна для отправки.',kb(nav()),state)
             d=await state.get_data(); answers=d.get('app_answers',{}) or {}; qs=question_rows()
             for q in qs:
                 key=q['question_key']; raw=answers.get(key)
                 if raw is not None and str(raw).strip()!='':
-                    ok,_,error=validate_answer(q['question_type'] or 'text',str(raw),q['choices'])
+                    ok,_,error=validate_answer((q['question_type'] or 'text').strip().lower(),str(raw),q['choices'])
                     log.info('validate %s: %s (%s)',key,ok,error)
             answers,invalid=validate_application_answers(qs,answers)
             if invalid:
@@ -1053,7 +1067,7 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
         if action=='decline':
             if not auth.is_admin(uid): return await denied(bot,chat,uid,state)
             target=int(p[2]); await push_screen(state,'decline_options',{'target':target}); r=execute('SELECT id,template_text FROM decline_templates ORDER BY id',all=True) or []
-            rows=[[(f'#{x["id"]} · {x["template_text"][:24]}',f'app:declinetpl:{target}:{x["id"]}')] for x in r]
+            rows=[[(f'#{x["id"]} — {x["template_text"][:24]}',f'app:declinetpl:{target}:{x["id"]}')] for x in r]
             rows += [[('Свой текст','app:declinetext:'+str(target)),('Окончательный отказ','app:declinefinal:'+str(target))]]+nav('app:open:'+str(target))
             return await safe_edit(bot,chat,uid,'<b>Выберите причину отказа</b>',kb(rows),state)
         if action=='declinetpl':
@@ -1076,7 +1090,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
             return await show_application_card(bot,chat,uid,state,target)
         if action=='retry':
             if not auth.is_admin(uid): return await denied(bot,chat,uid,state)
-            target=int(p[2]); r=app_row(target)
+            target=int(p[2])
+            if execute('SELECT 1 FROM blacklist WHERE user_id=?',(target,),one=True): return await safe_edit(bot,chat,uid,'Сначала удалите пользователя из чёрного списка.',kb(nav()),state)
+            r=app_row(target)
             if not r or r['state']!='canceled': return await safe_edit(bot,chat,uid,'Повторная попытка недоступна.',kb(nav()),state)
             save_history(target,r['tag'],'canceled',r['comment'],r['answers'],uid)
             execute("UPDATE applications SET state='created',comment=NULL,answers='{}',locked_by=NULL,locked_at=NULL WHERE user=? AND state='canceled'",(target,))
@@ -1489,6 +1505,10 @@ async def join_request(req:ChatJoinRequest,bot:Bot):
         pass
     except Exception:
         log.exception('could not verify join-request membership')
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?',(req.from_user.id,),one=True):
+        try: await req.decline()
+        except Exception: log.exception('join request from blacklisted user decline failed')
+        return
     row=execute('SELECT state FROM applications WHERE user=?',(req.from_user.id,),one=True)
     if not row or row['state']!='applied':
         try: await req.decline()

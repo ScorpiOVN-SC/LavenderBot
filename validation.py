@@ -1,10 +1,42 @@
 from __future__ import annotations
-import json, os, re
+import json, os, re, html
+
+
+def normalize_choices(choices):
+    """Return clean display labels from stored choices (including legacy button objects)."""
+    if isinstance(choices, str):
+        try:
+            choices = json.loads(choices)
+        except (TypeError, ValueError):
+            choices = [line.strip() for line in choices.splitlines()]
+    if not isinstance(choices, (list, tuple)):
+        return []
+    result = []
+    for item in choices:
+        value = item
+        if isinstance(item, dict):
+            value = next((item.get(k) for k in ('text', 'label', 'title', 'value', 'name', 'caption', 'button_text', 'html')
+                          if isinstance(item.get(k), (str, int, float)) and str(item.get(k)).strip()), '')
+        elif not isinstance(item, (str, int, float)):
+            # Some legacy records accidentally stored a DOM button instead of its label.
+            value = getattr(item, 'text', '') or getattr(item, 'textContent', '')
+        label = str(value).strip() if value is not None else ''
+        # For legacy records such as {"html": "<button>Yes</button>"}, keep only visible text.
+        if re.search(r'</?(?:button|span|div|a|strong|em|p)\b', label, re.I):
+            label = re.sub(r'<[^>]*>', ' ', label)
+            label = html.unescape(re.sub(r'\s+', ' ', label)).strip()
+        if re.fullmatch(r'(?:\[object\s+[^]]+\]|object\s+(?:html\s*)?button|htmlbuttonelement)', label, re.I):
+            continue
+        if not label or re.fullmatch(r'\[object\s+[^]]+\]', label, re.I):
+            continue
+        if label not in result:
+            result.append(label[:64])
+    return result
 
 
 def validate_answer(question_type: str, raw_value: str, choices=None):
     raw = raw_value or ''
-    kind = question_type or 'text'
+    kind = (question_type or 'text').strip().lower()
     if kind == 'text':
         value = raw.strip(); ok = len(value) > 0
         return ok, value, '' if ok else 'Ответ не может быть пустым'
@@ -23,10 +55,7 @@ def validate_answer(question_type: str, raw_value: str, choices=None):
         return True, value, ''
     if kind == 'choice':
         value = raw.strip()
-        if isinstance(choices, str):
-            try: choices = json.loads(choices)
-            except Exception: choices = []
-        choices = choices or []
+        choices = normalize_choices(choices)
         if value not in choices: return False, None, 'Выберите вариант из списка'
         return True, value, ''
     return False, None, 'Неизвестный тип вопроса'
@@ -40,11 +69,11 @@ def validate_application_answers(questions, answers):
         key = question['question_key']
         raw = normalized.get(key)
         if raw is None or str(raw).strip() == '':
-            errors.append(f"• {question['question_text']}: не заполнен")
+            errors.append(f"— {question['question_text']}: не заполнен")
             continue
         ok, value, error = validate_answer(question['question_type'] or 'text', str(raw), question['choices'])
         if not ok:
-            errors.append(f"• {question['question_text']}: {error or 'неверный формат'}")
+            errors.append(f"— {question['question_text']}: {error or 'неверный формат'}")
         else:
             normalized[key] = value
     return normalized, errors

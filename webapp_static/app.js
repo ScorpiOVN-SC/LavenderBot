@@ -113,12 +113,40 @@ async function busy(btn, fn) {
 const loading = () => h('div', { class: 'spin', role: 'status', 'aria-label': 'Загрузка' });
 function openUrl(u) { try { if (tg && /^https:\/\/t\.me\//.test(u)) tg.openTelegramLink(u); else if (tg) tg.openLink(u); else window.open(u, '_blank', 'noopener'); } catch (e) { window.open(u, '_blank', 'noopener'); } }
 const fmtDate = s => { if (!s) return ''; const d = new Date(String(s).replace(' ', 'T') + (/[zZ+]/.test(String(s)) ? '' : 'Z')); return isNaN(d) ? String(s) : d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); };
-const STATE = { created: ['Заявка не отправлена', ''], sended: ['На рассмотрении', 'warn'], applied: ['Одобрена', 'ok'], canceled: ['Отклонена', 'bad'], canceled_final: ['Окончательный отказ', 'bad'] };
+const STATE = { created: ['Заявка не отправлена', ''], sended: ['На рассмотрении', 'warn'], applied: ['Одобрена', 'ok'], blocked: ['Подача ограничена', 'bad'], canceled: ['Отклонена', 'bad'], canceled_final: ['Окончательный отказ', 'bad'] };
 const pill = st => h('span', { class: 'pill ' + (STATE[st] ? STATE[st][1] : '') }, STATE[st] ? STATE[st][0] : st);
+function serverMark(cls) {
+  const logoUrl = new URL('/static/lavender-mark.png?v=2', window.location.origin).toString();
+  const img = h('img', { class: cls, src: logoUrl, alt: 'Логотип Lavender Park' });
+  img.loading = 'eager'; img.decoding = 'async';
+  img.addEventListener('error', () => {
+    const fallback = h('span', { class: cls + ' logo-fallback', role: 'img', 'aria-label': 'Lavender Park' }, 'L');
+    img.replaceWith(fallback);
+  }, { once: true });
+  return img;
+}
+function choiceLabel(value) {
+  let label = '';
+  if (typeof value === 'string' || typeof value === 'number') label = String(value).trim();
+  else if (value && typeof value === 'object') {
+    if (typeof Element !== 'undefined' && value instanceof Element) label = (value.textContent || '').trim();
+    else for (const key of ['text', 'label', 'title', 'value', 'name', 'caption', 'button_text']) {
+      const candidate = value[key];
+      if (typeof candidate === 'string' || typeof candidate === 'number') {
+        label = String(candidate).trim(); if (label) break;
+      }
+    }
+  }
+  if (/^(?:\[object\s+[^]]+\]|object\s+(?:html\s*)?button|htmlbuttonelement)$/i.test(label)) return '';
+  return label;
+}
+function choiceOptions(question) {
+  return Array.isArray(question.choices) ? [...new Set(question.choices.map(choiceLabel).filter(Boolean))] : [];
+}
 const topbar = (right) => h('div', { class: 'topbar' },
-  h('div', { class: 'brand' }, h('img', { class: 'brand-mark', src: '/static/server-emblem.jpg', alt: 'Эмблема Lavender Park' }), h('span', {}, 'Lavender Park')),
+  h('div', { class: 'brand' }, serverMark('brand-mark'), h('span', {}, 'Lavender Park')),
   right || null);
-const title = (t, sub) => h('div', { style: 'margin:6px 2px 16px' }, h('h1', { style: 'font-size:24px' }, t), sub ? h('p', { class: 'muted', style: 'margin-top:6px' }, sub) : null);
+const title = (t, sub) => h('div', { style: 'margin:0 2px 3px' }, h('h1', { style: 'font-size:24px' }, t), sub ? h('p', { class: 'muted', style: 'margin-top:6px' }, sub) : null);
 const notice = (t, text, actions) => h('div', { class: 'card center' }, h('h3', { style: 'margin-bottom:8px' }, t), text ? h('p', { class: 'muted pre' }, text) : null, actions ? h('div', { class: 'row', style: 'justify-content:center;margin-top:16px' }, actions) : null);
 
 /* ---------- router ---------- */
@@ -128,6 +156,7 @@ const SCREENS = {};
 function go(name, params) { nav.stack.push({ name, params: params || {} }); show(); }
 function root(name, params) { nav.stack = [{ name, params: params || {} }]; show(); }
 function back() { if (nav.stack.length > 1) { nav.stack.pop(); show(); } }
+function appScreen(node) { if (node && node.classList) node.classList.add('app-screen'); return node; }
 function swap(name, params) { nav.stack[nav.stack.length - 1] = { name, params: params || {} }; show(); }
 if (tg && tg.BackButton) tg.BackButton.onClick(back);
 
@@ -138,8 +167,8 @@ async function show() {
   try {
     const node = await SCREENS[cur.name](cur.params);
     if (cur !== nav.stack[nav.stack.length - 1]) return;
-    $app.replaceChildren(node); window.scrollTo(0, 0);
-  } catch (e) { if (cur === nav.stack[nav.stack.length - 1]) $app.replaceChildren(errorScreen(e)); }
+    $app.replaceChildren(appScreen(node)); window.scrollTo(0, 0);
+  } catch (e) { if (cur === nav.stack[nav.stack.length - 1]) $app.replaceChildren(appScreen(errorScreen(e))); }
   renderTabs();
 }
 function errorScreen(e) {
@@ -169,9 +198,9 @@ async function loadMe() { ME.v = await api('me'); return ME.v; }
 SCREENS.home = async () => {
   const m = await loadMe(), st = m.state, wrap = h('div', { class: 'screen screen-home' });
   const cta = [];
-  if (st === 'created') cta.push(m.applications_open ? h('button', { class: 'btn', onclick: () => root('apply') }, 'Подать заявку') : h('button', { class: 'btn', disabled: true }, 'Приём заявок закрыт'));
+  if (st === 'created') cta.push(m.applications_open ? h('button', { class: 'btn', onclick: () => root('apply') }, m.retry_available ? 'Подать заново' : 'Подать заявку') : h('button', { class: 'btn', disabled: true }, 'Приём заявок закрыт'));
   if (st === 'applied') { cta.push(h('button', { class: 'btn', onclick: e => busy(e.target, getInvite) }, 'Получить ссылку')); cta.push(h('button', { class: 'btn ghost', onclick: () => root('build') }, 'Сборка')); }
-  if (st === 'sended' || st === 'canceled' || st === 'canceled_final') cta.push(h('button', { class: 'btn', onclick: () => root('status') }, 'Статус заявки'));
+  if (st === 'sended' || st === 'blocked' || st === 'canceled' || st === 'canceled_final') cta.push(h('button', { class: 'btn', onclick: () => root('status') }, 'Статус заявки'));
   cta.push(h('button', { class: 'btn ghost', onclick: () => root('about') }, 'Узнать больше'));
   wrap.append(topbar(pill(st)),
     h('section', { class: 'hero' }, h('h1', {}, 'Открой Minecraft по-новому!'), h('p', { class: 'pre' }, m.welcome), h('div', { class: 'row' }, cta)));
@@ -187,8 +216,8 @@ SCREENS.about = async () => {
   const [m, d] = await Promise.all([ME.v ? ME.v : loadMe(), api('server')]);
   return h('div', { class: 'screen screen-about' }, topbar(),
     h('section', { class: 'about-identity' },
-      h('img', { class: 'about-mark', src: '/static/server-emblem.jpg', alt: 'Эмблема Lavender Park' }),
-      h('div', {}, h('h2', {}, 'Lavender Park'), h('p', {}, 'Minecraft-сервер · своё сообщество'))),
+      serverMark('about-mark'),
+      h('div', {}, h('h2', {}, 'Lavender Park'), h('p', {}, 'Minecraft-сервер / своё сообщество'))),
     title('О сервере'), h('div', { class: 'card about-copy' }, h('p', { class: 'pre' }, d.text)),
     d.has_video ? h('button', { class: 'btn block', onclick: e => busy(e.target, async () => { await api('server_video'); toast('Видео отправлено в чат с ботом'); }) }, 'Показать видео в чате') : null);
 };
@@ -197,13 +226,14 @@ SCREENS.status = async () => {
   const m = await loadMe(), st = m.state, w = h('div', {}, topbar(), title('Моя заявка'));
   if (m.user.is_admin) return h('div', {}, topbar(), notice('Вы администратор', 'Администраторы не подают заявки.'));
   const c = h('div', { class: 'card' }, h('div', { class: 'row-top' }, h('h3', {}, 'Статус'), pill(st)));
-  if (st === 'created') c.append(h('p', { class: 'muted', style: 'margin-top:10px' }, 'Заявка ещё не отправлена.'));
+  if (st === 'created') c.append(h('p', { class: 'muted', style: 'margin-top:10px' }, m.retry_available ? 'Предыдущая заявка отклонена, но повторная подача уже открыта. Заполните анкету заново.' : 'Заявка ещё не отправлена.'));
+  if (st === 'blocked') c.append(h('p', { class: 'muted', style: 'margin-top:10px' }, 'Подача заявки недоступна. Обратитесь к администрации.'));
   if (st === 'sended') c.append(h('p', { class: 'muted', style: 'margin-top:10px' }, 'Заявка рассматривается. Мы сообщим о решении в Telegram.'));
-  if (m.reviewer) c.append(h('p', { class: 'small muted', style: 'margin-top:10px' }, 'Рассмотрел: ' + m.reviewer + (m.reviewed_at ? ' · ' + fmtDate(m.reviewed_at) : '')));
+  if (m.reviewer) c.append(h('p', { class: 'small muted', style: 'margin-top:10px' }, 'Рассмотрел: ' + m.reviewer + (m.reviewed_at ? ' — ' + fmtDate(m.reviewed_at) : '')));
   if (m.comment && st !== 'applied') c.append(h('div', { class: 'err-box' }, m.comment));
   if (st === 'canceled') c.append(h('p', { class: 'muted small' }, 'Повторная подача станет доступна, если администрация разрешит новую попытку.'));
   w.append(c);
-  if (st === 'created') w.append(h('button', { class: 'btn block', disabled: !m.applications_open, onclick: () => go('apply') }, m.applications_open ? 'Подать заявку' : 'Приём заявок закрыт'));
+  if (st === 'created') w.append(h('button', { class: 'btn block', disabled: !m.applications_open, onclick: () => go('apply') }, m.applications_open ? (m.retry_available ? 'Подать заново' : 'Подать заявку') : 'Приём заявок закрыт'));
   if (st === 'applied') w.append(h('button', { class: 'btn block', onclick: e => busy(e.target, getInvite) }, 'Получить ссылку'));
   return w;
 };
@@ -220,10 +250,19 @@ SCREENS.apply = async () => {
   if (d.state !== 'created') return SCREENS.status();
   if (!d.open) return h('div', {}, topbar(), notice('Приём заявок закрыт', 'Загляните позже.'));
   const qs = d.questions; if (!qs.length) return h('div', {}, topbar(), notice('Анкета пока не настроена', 'Попробуйте позже.'));
-  const ans = loadDraft(); let i = 0; const box = h('div');
+  if (d.retry_available) clearDraft();
+  const ans = Object.assign({}, d.answers || {}, loadDraft());
+  for (const q of qs) {
+    const kind = String(q.type || 'text').trim().toLowerCase();
+    if (typeof ans[q.key] !== 'string' && typeof ans[q.key] !== 'number') delete ans[q.key];
+    if (kind === 'choice' && !choiceOptions(q).includes(String(ans[q.key] || ''))) delete ans[q.key];
+    if (typeof ans[q.key] === 'string' && /\[object (?:HTMLButtonElement|Object)\]/i.test(ans[q.key])) delete ans[q.key];
+  }
+  saveDraft(ans); let i = 0; const box = h('div');
   const valid = (q, v) => { v = (v == null ? '' : String(v)).trim(); if (!v) return false;
-    if (q.type === 'number') return /^[0-9]+$/.test(v); if (q.type === 'nick') return /^[A-Za-z0-9_]{3,16}$/.test(v); if (q.type === 'choice') return q.choices.includes(v); return true; };
-  const hint = q => q.type === 'number' ? 'Только цифры' : q.type === 'nick' ? 'Ник: 3–16 символов, латиница, цифры и _' : '';
+    const kind = String(q.type || 'text').trim().toLowerCase();
+    if (kind === 'number') return /^[0-9]+$/.test(v); if (kind === 'nick') return /^[A-Za-z0-9_]{3,16}$/.test(v); if (kind === 'choice') return choiceOptions(q).includes(v); return true; };
+  const hint = q => String(q.type || '').toLowerCase() === 'number' ? 'Только цифры' : String(q.type || '').toLowerCase() === 'nick' ? 'Ник: 3–16 символов, латиница, цифры и _' : '';
   function draw() {
     box.replaceChildren();
     if (i >= qs.length) {
@@ -239,8 +278,23 @@ SCREENS.apply = async () => {
     const next = h('button', { class: 'btn', disabled: !valid(q, ans[q.key]), onclick: () => { i++; draw(); } }, i === qs.length - 1 ? 'К проверке' : 'Далее');
     const upd = v => { ans[q.key] = v; saveDraft(ans); next.disabled = !valid(q, v); };
     box.append(h('div', { class: 'muted small' }, `Вопрос ${i + 1} из ${qs.length}`), h('div', { class: 'progress' }, h('i', { style: `width:${Math.round(i / qs.length * 100)}%` })), h('h3', { style: 'margin-bottom:14px;font-size:20px' }, q.text));
-    if (q.type === 'choice') { const opts = q.choices.map(c => h('button', { class: 'choice' + (ans[q.key] === c ? ' on' : ''), onclick: () => { upd(c); opts.forEach(o => o.classList.toggle('on', o.textContent === c)); } }, c)); box.append(opts); }
-    else { input = q.type === 'text' ? h('textarea', { maxlength: 1500, value: ans[q.key] || '' }) : h('input', { maxlength: 40, inputmode: q.type === 'number' ? 'numeric' : 'text', autocapitalize: 'off', autocomplete: 'off', value: ans[q.key] || '' });
+    const kind = String(q.type || 'text').trim().toLowerCase();
+    if (kind === 'choice') {
+      box.setAttribute('role', 'radiogroup');
+      box.setAttribute('aria-label', q.text || 'Варианты ответа');
+      const choices = choiceOptions(q);
+      if (!choices.length) box.append(h('div', { class: 'err-box' }, 'Для этого вопроса пока не настроены варианты ответа. Сообщите администрации.'));
+      const opts = choices.map(label => {
+        const selected = String(ans[q.key] || '') === label;
+        const option = h('button', { type: 'button', role: 'radio', 'aria-checked': selected ? 'true' : 'false', class: 'choice' + (selected ? ' on' : ''), onclick: () => {
+          upd(label);
+          opts.forEach(o => { const active = o.dataset.choice === label; o.classList.toggle('on', active); o.setAttribute('aria-checked', active ? 'true' : 'false'); });
+        } }, label);
+        option.dataset.choice = label; return option;
+      });
+      box.append(...opts);
+    }
+    else { input = kind === 'text' ? h('textarea', { maxlength: 1500, value: ans[q.key] || '' }) : h('input', { maxlength: 40, inputmode: kind === 'number' ? 'numeric' : 'text', autocapitalize: 'off', autocomplete: 'off', value: ans[q.key] || '' });
       input.addEventListener('input', () => upd(input.value)); box.append(input); if (hint(q)) box.append(h('p', { class: 'muted small', style: 'margin-top:8px' }, hint(q))); }
     box.append(h('div', { class: 'row', style: 'margin-top:18px' }, i > 0 ? h('button', { class: 'btn soft', onclick: () => { i--; draw(); } }, 'Назад') : null, next));
   }
@@ -263,7 +317,7 @@ SCREENS.branch = async ({ b }) => {
 
 /* ---------- admin: queue / search / card ---------- */
 const appItem = (it, extra) => h('div', { class: 'card click', onclick: () => go('card', { uid: it.uid }) }, h('div', { class: 'list-item' },
-  h('div', { class: 'grow' }, h('h3', { class: 'ellipsis' }, it.name), h('p', { class: 'muted small' }, 'ID ' + it.uid + (it.created_at ? ' · ' + fmtDate(it.created_at) : '') + (it.locked_by ? ' · у ' + it.locked_by : ''))), extra || pill(it.state)));
+  h('div', { class: 'grow' }, h('h3', { class: 'ellipsis' }, it.name), h('p', { class: 'muted small' }, 'ID ' + it.uid + (it.created_at ? ' — ' + fmtDate(it.created_at) : '') + (it.locked_by ? ' — у ' + it.locked_by : ''))), extra || pill(it.state)));
 SCREENS.queue = async () => {
   const [m, d] = await Promise.all([loadMe(), api('a_pending')]); renderTabs();
   return h('div', {}, topbar(h('button', { class: 'btn sm soft', onclick: show }, 'Обновить')), title('Заявки', d.items.length ? `На рассмотрении: ${d.items.length}` : 'Новых заявок нет'),
@@ -281,16 +335,16 @@ SCREENS.card = async ({ uid }) => {
   const done = (msg, to) => { toast(msg); loadMe().then(() => { to ? swap('card', { uid }) : back(); }); };
   const actions = h('div', { class: 'col', style: 'margin-top:6px' });
   if (c.state === 'sended') {
-    actions.append(act('Одобрить', 'ok', async () => { const r = await api('a_approve', { uid }); done('Заявка одобрена' + (r.rcon ? ' · RCON: ' + r.rcon : '')); }, ['Одобрить заявку?', c.name]));
+    actions.append(act('Одобрить', 'ok', async () => { const r = await api('a_approve', { uid }); done('Заявка одобрена' + (r.rcon ? ' — RCON: ' + r.rcon : '')); }, ['Одобрить заявку?', c.name]));
     actions.append(h('button', { class: 'btn bad', onclick: () => declineSheet(uid, c.name, () => done('Заявка отклонена')) }, 'Отклонить'));
     actions.append(act('Взять в работу', 'soft', async () => { await api('a_lock', { uid }); toast('Заявка закреплена за вами'); }));
   }
   if (c.state === 'applied') actions.append(act('Повторно отправить ссылку', '', async () => { await api('a_resend', { uid }); toast('Новая ссылка отправлена пользователю'); }, ['Создать и отправить новую ссылку?', 'Пользователь получит её в чате с ботом.']));
-  if (c.state === 'canceled') actions.append(act('Дать ещё одну попытку', '', async () => { await api('a_retry', { uid }); done('Повторная подача разрешена', true); }, ['Разрешить повторную подачу?', 'Прошлые ответы будут очищены.']));
-  return h('div', {}, topbar(pill(c.state)), title(c.name, 'ID ' + c.uid + (c.username ? ' · @' + c.username : '')),
+  if (c.state === 'canceled' && !c.blacklisted) actions.append(act('Дать ещё одну попытку', '', async () => { await api('a_retry', { uid }); done('Повторная подача разрешена', true); }, ['Разрешить повторную подачу?', 'Прошлые ответы будут очищены.']));
+  return h('div', {}, topbar(pill(c.state)), title(c.name, 'ID ' + c.uid + (c.username ? ' — @' + c.username : '')),
     c.locked_by ? h('div', { class: 'err-box' }, 'Заявку удерживает: ' + c.locked_by) : null,
     h('div', { class: 'card' }, c.answers.map(a => h('div', { class: 'qa' }, h('div', { class: 'q' }, a.q), h('div', { class: 'pre' }, a.a))),
-      c.reviewer ? h('p', { class: 'small muted', style: 'margin-top:10px' }, 'Рассмотрел: ' + c.reviewer + (c.reviewed_at ? ' · ' + fmtDate(c.reviewed_at) : '')) : null,
+      c.reviewer ? h('p', { class: 'small muted', style: 'margin-top:10px' }, 'Рассмотрел: ' + c.reviewer + (c.reviewed_at ? ' — ' + fmtDate(c.reviewed_at) : '')) : null,
       c.comment ? h('p', { class: 'small', style: 'margin-top:6px;color:var(--bad)' }, c.comment) : null),
     h('a', { class: 'btn soft block', style: 'margin-bottom:10px', href: 'tg://user?id=' + c.uid }, 'Открыть профиль'), actions);
 };
@@ -328,7 +382,7 @@ SCREENS.m_settings = async () => {
 SCREENS.m_questions = async () => {
   const d = await api('m_questions');
   return h('div', {}, topbar(h('button', { class: 'btn sm', onclick: () => go('m_qedit', { q: null }) }, 'Добавить')), title('Вопросы анкеты'),
-    d.items.map(q => h('div', { class: 'card click', onclick: () => go('m_qedit', { q }) }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, q.text), h('p', { class: 'muted small' }, q.key + ' · ' + q.type)), h('span', { class: 'muted' }, '›')))));
+    d.items.map(q => h('div', { class: 'card click', onclick: () => go('m_qedit', { q }) }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, q.text), h('p', { class: 'muted small' }, q.key + ' / ' + q.type)), h('span', { class: 'muted' }, '›')))));
 };
 SCREENS.m_qedit = async ({ q }) => {
   const isNew = !q; q = q || { key: '', text: '', display: 'Ответ: {answer}', type: 'text', choices: [] };
@@ -351,11 +405,11 @@ SCREENS.m_templates = async () => { const d = await api('m_templates'), inp = h(
     d.items.map(t => h('div', { class: 'card' }, h('div', { class: 'list-item' }, h('p', { class: 'grow pre' }, t.text), h('button', { class: 'btn sm bad', onclick: e => busy(e.target, async () => { if (await confirmSheet('Удалить шаблон?', t.text, 'Удалить', 'bad')) { await api('m_tpl_delete', { id: t.id }); show(); } }) }, 'Удалить'))))); };
 SCREENS.m_blacklist = async () => { const d = await api('m_blacklist'), u = h('input', { placeholder: 'ID или @username' }), r = h('input', { placeholder: 'Причина', maxlength: 500 });
   return h('div', {}, topbar(), title('Чёрный список'), h('div', { class: 'card col' }, u, r, h('button', { class: 'btn', onclick: e => busy(e.target, async () => { await api('m_bl_add', { user: u.value, reason: r.value }); show(); }) }, 'Добавить')),
-    d.items.length ? d.items.map(b => h('div', { class: 'card' }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, b.name), h('p', { class: 'muted small' }, 'ID ' + b.id + ' · ' + b.reason)),
+    d.items.length ? d.items.map(b => h('div', { class: 'card' }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, b.name), h('p', { class: 'muted small' }, 'ID ' + b.id + ' — ' + b.reason)),
       h('button', { class: 'btn sm soft', onclick: e => busy(e.target, async () => { if (await confirmSheet('Убрать из списка?', b.name, 'Убрать')) { await api('m_bl_remove', { id: b.id }); show(); } }) }, 'Убрать')))) : notice('Список пуст')); };
 SCREENS.m_admins = async () => { const d = await api('m_admins'), inp = h('input', { placeholder: 'Telegram ID', inputmode: 'numeric' });
   return h('div', {}, topbar(), title('Администраторы'), h('div', { class: 'card' }, inp, h('button', { class: 'btn block', style: 'margin-top:10px', onclick: e => busy(e.target, async () => { await api('m_admin_add', { id: inp.value }); show(); }) }, 'Добавить')),
-    d.items.map(a => h('div', { class: 'card' }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, a.name), h('p', { class: 'muted small' }, 'ID ' + a.id + (a.main ? ' · главный' : ''))),
+    d.items.map(a => h('div', { class: 'card' }, h('div', { class: 'list-item' }, h('div', { class: 'grow' }, h('h3', {}, a.name), h('p', { class: 'muted small' }, 'ID ' + a.id + (a.main ? ' — главный' : ''))),
       a.main ? null : h('button', { class: 'btn sm bad', onclick: e => busy(e.target, async () => { if (await confirmSheet('Удалить администратора?', a.name, 'Удалить', 'bad')) { await api('m_admin_remove', { id: a.id }); show(); } }) }, 'Удалить'))))); };
 SCREENS.m_log = async ({ page }) => { page = page || 0; const d = await api('m_log', { page }), pages = Math.max(1, Math.ceil(d.total / d.size));
   return h('div', {}, topbar(), title('Недавние действия', 'Всего записей: ' + d.total), d.items.map(l => h('div', { class: 'card' }, h('p', {}, h('b', {}, l.admin), ' ' + l.action + (l.target ? ' — ' + l.target : '')), l.details ? h('p', { class: 'muted small pre' }, l.details) : null, h('p', { class: 'muted small' }, fmtDate(l.at)))),
@@ -364,5 +418,5 @@ SCREENS.m_log = async ({ page }) => { page = page || 0; const d = await api('m_l
 /* ---------- boot ---------- */
 (async function boot() {
   try { const m = await loadMe(); root(m.user.is_admin ? 'queue' : 'home'); }
-  catch (e) { $app.replaceChildren(errorScreen(e)); }
+  catch (e) { $app.replaceChildren(appScreen(errorScreen(e))); }
 })();

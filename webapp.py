@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import auth
 import settings_store as S
 from db import execute, transaction
-from validation import validate_application_answers
+from validation import validate_application_answers, normalize_choices
 
 log = logging.getLogger('lavender.webapp')
 STATIC_DIR = Path(__file__).resolve().parent / 'webapp_static'
@@ -89,11 +89,7 @@ def _questions():
 
 
 def _choices(raw) -> list[str]:
-    try:
-        v = json.loads(raw or '[]')
-        return [str(x) for x in v] if isinstance(v, list) else []
-    except (TypeError, ValueError):
-        return []
+    return normalize_choices(raw)
 
 
 def _s(data: dict, key: str, maxlen: int = 3500, required: bool = True) -> str:
@@ -121,6 +117,8 @@ def _applications_open() -> bool:
 def build_allowed(uid: int) -> bool:
     if auth.is_admin(uid):
         return True
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?', (uid,), one=True):
+        return False
     r = _app(uid)
     return bool(r and r['state'] == 'applied')
 
@@ -128,13 +126,16 @@ def build_allowed(uid: int) -> bool:
 # ------------------------------------------------------------------ user endpoints
 async def me(uid, user, data):
     r = _app(uid)
-    state = r['state'] if r else 'created'
+    blacklisted = bool(execute('SELECT 1 FROM blacklist WHERE user_id=?', (uid,), one=True))
+    raw_state = r['state'] if r else 'created'
+    retry_available = bool(not blacklisted and r and ((raw_state == 'canceled' and r['reviewed_by']) or (raw_state == 'created' and r['comment'] and r['reviewed_by'])))
+    state = 'blocked' if blacklisted else ('created' if raw_state == 'canceled' and retry_available else raw_state)
     is_admin = auth.is_admin(uid)
     first = (user.get('first_name') or '').strip()
     out = {
         'user': {'id': uid, 'name': _name(uid, first) if first else _name(uid), 'is_admin': is_admin, 'is_main': auth.is_main_admin(uid)},
-        'state': state, 'comment': r['comment'] if r else None,
-        'applications_open': _applications_open(), 'build_available': build_allowed(uid),
+        'state': state, 'comment': r['comment'] if r else None, 'retry_available': retry_available,
+        'applications_open': _applications_open(), 'build_available': build_allowed(uid), 'blacklisted': blacklisted,
         'has_video': bool(S.video_for('server')),
     }
     key = 'admin_welcome_text' if is_admin else 'welcome_text'
@@ -142,7 +143,7 @@ async def me(uid, user, data):
     out['welcome'] = H.get_text(key, name=out['user']['name'], count=pending)
     if is_admin:
         out['pending'] = pending
-    if r and state in ('applied', 'canceled', 'canceled_final'):
+    if r and (state in ('applied', 'canceled', 'canceled_final') or retry_available):
         reviewer, at = H.reviewer_for_application(r)
         out['reviewer'] = _name(reviewer) if reviewer else None
         out['reviewed_at'] = at
@@ -164,26 +165,33 @@ async def server_video(uid, user, data):
 async def application(uid, user, data):
     if auth.is_admin(uid):
         raise ApiError('Администраторы не подают заявки', 'forbidden', 403)
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?', (uid,), one=True):
+        raise ApiError('Подача заявки недоступна. Обратитесь к администрации.', 'forbidden', 403)
     r = _app(uid)
     state = r['state'] if r else 'created'
+    retry_available = bool(r and ((state == 'canceled' and r['reviewed_by']) or (state == 'created' and r['comment'] and r['reviewed_by'])))
+    if state == 'canceled' and retry_available:
+        state = 'created'
     try:
-        saved = json.loads(r['answers'] or '{}') if r else {}
+        saved = {} if retry_available else (json.loads(r['answers'] or '{}') if r else {})
     except (TypeError, ValueError):
         saved = {}
-    return {'state': state, 'open': _applications_open(), 'answers': saved,
-            'questions': [{'key': q['question_key'], 'text': q['question_text'], 'type': q['question_type'],
+    return {'state': state, 'open': _applications_open(), 'answers': saved, 'retry_available': retry_available,
+            'questions': [{'key': q['question_key'], 'text': q['question_text'], 'type': (q['question_type'] or 'text').strip().lower(),
                            'choices': _choices(q['choices'])} for q in _questions()]}
 
 
 async def submit(uid, user, data):
     if auth.is_admin(uid):
         raise ApiError('Администраторы не подают заявки', 'forbidden', 403)
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?', (uid,), one=True):
+        raise ApiError('Подача заявки недоступна. Обратитесь к администрации.', 'forbidden', 403)
     if not _applications_open():
         raise ApiError(H.get_text('applications_closed_text'), 'closed', 403)
     if await H.is_chat_member(uid):
         raise ApiError('Вы уже являетесь участником чата. Подача заявки недоступна.', 'member', 409)
     r = _app(uid)
-    if r and r['state'] != 'created':
+    if r and r['state'] not in ('created', 'canceled'):
         raise ApiError('Заявка уже отправлена или обработана.', 'conflict', 409)
     answers = data.get('answers')
     if not isinstance(answers, dict):
@@ -197,7 +205,7 @@ async def submit(uid, user, data):
         raise ApiError('\n'.join(errors), 'invalid')
     if not r:
         execute("INSERT OR IGNORE INTO applications(user,tag,state,answers) VALUES(?,?,'created','{}')", (uid, user.get('username')))
-    n = execute("UPDATE applications SET state='sended',answers=?,tag=?,created_at=CURRENT_TIMESTAMP,comment=NULL,reviewed_by=NULL,reviewed_at=NULL,join_notice_status='pending',join_notice_at=NULL WHERE user=? AND state='created'",
+    n = execute("UPDATE applications SET state='sended',answers=?,tag=?,created_at=CURRENT_TIMESTAMP,comment=NULL,reviewed_by=NULL,reviewed_at=NULL,join_notice_status='pending',join_notice_at=NULL WHERE user=? AND state IN ('created','canceled')",
                 (json.dumps(normalized, ensure_ascii=False), user.get('username'), uid))
     if n != 1:
         raise ApiError('Заявка уже отправлена или обработана.', 'conflict', 409)
@@ -292,7 +300,8 @@ async def a_card(uid, user, data):
         answers = {}
     reviewer, at = H.reviewer_for_application(r)
     lock = r['locked_by']
-    return {'uid': target, 'name': _name(target), 'username': r['tag'], 'state': r['state'], 'comment': r['comment'],
+    blacklisted = bool(execute('SELECT 1 FROM blacklist WHERE user_id=?', (target,), one=True))
+    return {'uid': target, 'name': _name(target), 'username': r['tag'], 'state': r['state'], 'comment': r['comment'], 'blacklisted': blacklisted,
             'reviewer': _name(reviewer) if reviewer else None, 'reviewed_at': at, 'created_at': r['created_at'],
             'locked_by': _name(lock) if lock and lock != uid else None,
             'answers': [{'q': q['question_text'], 'a': str(answers.get(q['question_key'], 'Не заполнено'))} for q in _questions()]}
@@ -307,6 +316,8 @@ async def a_lock(uid, user, data):
 
 async def a_approve(uid, user, data):
     target = _uid_arg(data)
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?', (target,), one=True):
+        raise ApiError('Пользователь находится в чёрном списке. Сначала снимите ограничение.', 'forbidden', 403)
     try:
         ok, msg = await H.approve_application(target, uid)
     except PermissionError:
@@ -331,21 +342,27 @@ async def a_decline(uid, user, data):
         raise ApiError('Заявка уже обработана или не найдена.', 'conflict', 409)
     if r['locked_by'] not in (None, uid):
         raise ApiError('Заявку удерживает другой администратор.', 'locked', 409)
-    status = 'canceled_final' if final else 'canceled'
+    history_status = 'canceled_final' if final else 'canceled'
+    current_state = 'canceled_final' if final else 'created'
     with transaction(immediate=True) as c:
-        cur = c.execute("UPDATE applications SET state=?,comment=?,reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL WHERE user=? AND state='sended' AND (locked_by IS NULL OR locked_by=?)",
-                        (status, reason, uid, datetime.now(timezone.utc).isoformat(), target, uid))
+        cur = c.execute("UPDATE applications SET state=?,comment=?,answers=CASE WHEN ?='created' THEN '{}' ELSE answers END,reviewed_by=?,reviewed_at=?,locked_by=NULL,locked_at=NULL WHERE user=? AND state='sended' AND (locked_by IS NULL OR locked_by=?)",
+                        (current_state, reason, current_state, uid, datetime.now(timezone.utc).isoformat(), target, uid))
         if cur.rowcount != 1:
             raise ApiError('Заявка уже была обработана.', 'conflict', 409)
-    H.save_history(target, r['tag'], status, reason, r['answers'], uid)
-    H.log_admin_action(uid, 'окончательно отклонил заявку' if final else 'отклонил заявку', target, reason)
+    H.save_history(target, r['tag'], history_status, reason, r['answers'], uid)
+    H.log_admin_action(uid, 'окончательно отклонил заявку' if final else 'отклонил заявку и автоматически открыл повторную подачу', target, reason)
     await H.refresh_admin_pending_notice()
-    await H.notify_user(target, ('Окончательный отказ: ' if final else 'Заявка отклонена: ') + reason)
-    return {'ok': True}
+    message = ('Окончательный отказ: ' if final else 'Заявка отклонена, но повторная подача уже доступна. Предыдущие ответы сброшены. Причина: ') + reason
+    await H.notify_user(target, message)
+    if not final:
+        await H.send_fresh_menu(target)
+    return {'ok': True, 'retry_available': not final}
 
 
 async def a_retry(uid, user, data):
     target = _uid_arg(data)
+    if execute('SELECT 1 FROM blacklist WHERE user_id=?', (target,), one=True):
+        raise ApiError('Сначала удалите пользователя из чёрного списка.', 'forbidden', 403)
     r = _app(target)
     if not r or r['state'] != 'canceled':
         raise ApiError('Повторная попытка недоступна.', 'conflict', 409)
@@ -400,7 +417,7 @@ async def m_set(uid, user, data):
 
 async def m_questions(uid, user, data):
     return {'items': [{'key': q['question_key'], 'text': q['question_text'], 'display': q['display_text'],
-                       'type': q['question_type'], 'choices': _choices(q['choices'])} for q in _questions()]}
+                       'type': (q['question_type'] or 'text').strip().lower(), 'choices': _choices(q['choices'])} for q in _questions()]}
 
 
 async def m_q_save(uid, user, data):
@@ -414,7 +431,7 @@ async def m_q_save(uid, user, data):
     choices = None
     if typ == 'choice':
         raw = data.get('choices') or []
-        choices = [str(x).strip() for x in raw if str(x).strip()] if isinstance(raw, list) else []
+        choices = normalize_choices(raw)
         if len(choices) < 2 or len(choices) > 50 or any(len(x) > 64 for x in choices):
             raise ApiError('Нужно от 2 до 50 вариантов, до 64 символов каждый')
         choices = json.dumps(choices, ensure_ascii=False)

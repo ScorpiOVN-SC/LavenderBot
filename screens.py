@@ -14,19 +14,25 @@ def make_kb(rows):
 
 async def build_questions_menu(bot, chat_id, uid, state, payload):
     from db import execute
+    from validation import normalize_choices
     page = max(0, int(payload.get('page', 0)))
     items = execute('SELECT question_key,question_text,display_text,question_type,choices FROM questions ORDER BY order_num,id', all=True) or []
     size = 6; pages = max(1, (len(items)+size-1)//size); page = min(page, pages-1)
     rows = []
     for q in items[page*size:(page+1)*size]:
-        typ = q['question_type'] or 'text'
-        label = f"• {q['question_key']} | {typ} | {q['display_text']}"
+        typ = (q['question_type'] or 'text').strip().lower()
+        label = f"{q['question_key']} | {typ} | {q['display_text']}"
         if typ == 'choice':
-            try: label += ' [' + '/'.join(json.loads(q['choices'] or '[]')) + ']'
-            except Exception: pass
+            labels = normalize_choices(q['choices'])
+            if labels: label += ' [' + ' / '.join(labels) + ']'
         rows.append([(label[:55], f"q:item:{q['question_key']}")])
     rows.append([('Добавить', 'q:add')])
-    if pages > 1: rows.append([('<' if page else '•', f'q:page:{max(0,page-1)}'), (f'{page+1}/{pages}', 'noop'), ('>' if page+1<pages else '•', f'q:page:{min(pages-1,page+1)}')])
+    if pages > 1:
+        pager = []
+        if page > 0: pager.append(('←', f'q:page:{page-1}'))
+        pager.append((f'{page+1}/{pages}', 'noop'))
+        if page + 1 < pages: pager.append(('→', f'q:page:{page+1}'))
+        rows.append(pager)
     rows.append([('← Назад', 'nav:back')])
     return '<b>Вопросы</b>\n\nВыберите вопрос:', make_kb(rows)
 
@@ -74,13 +80,17 @@ async def build_main_menu(bot, chat_id, uid, state, payload):
                 make_kb([[('Открыть','webapp:'+settings_store.miniapp_url())]]))
     row = execute('SELECT state FROM applications WHERE user=?',(uid,),one=True)
     status = row['state'] if row else 'created'
+    blacklisted = bool(execute('SELECT 1 FROM blacklist WHERE user_id=?',(uid,),one=True))
     setting = execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)
     opened = bool(setting['is_open']) if setting else True
     rows = [[('О сервере','menu:server')]]
-    if status == 'applied': rows.insert(0,[('Получить ссылку','inv:get')]); rows.append([('Сборка','build:open')]); rows.append([('Информация о заявке','menu:status')])
-    elif status in ('sended','canceled','canceled_final'): rows.append([('Информация о заявке','menu:status')])
-    elif opened: rows.insert(0,[('Подать заявку','app:start')])
-    else: rows.insert(0,[('Приём заявок закрыт','menu:closed')])
+    if blacklisted: rows.insert(0,[('Информация о заявке','menu:status')])
+    elif status == 'applied': rows.insert(0,[('Получить ссылку','inv:get')]); rows.append([('Сборка','build:open')]); rows.append([('Информация о заявке','menu:status')])
+    elif not blacklisted and status in ('sended','canceled_final'): rows.append([('Информация о заявке','menu:status')])
+    elif not blacklisted and status == 'canceled' and opened: rows.insert(0,[('Подать заново','app:start')])
+    elif not blacklisted and status == 'canceled': rows.append([('Информация о заявке','menu:status')])
+    elif not blacklisted and opened: rows.insert(0,[('Подать заявку','app:start')])
+    elif not blacklisted: rows.insert(0,[('Приём заявок закрыт','menu:closed')])
     profile=execute('SELECT first_name FROM bot_users WHERE user_id=?',(uid,),one=True)
     name=profile['first_name'] if profile and profile['first_name'] else 'пользователь'
     import html
