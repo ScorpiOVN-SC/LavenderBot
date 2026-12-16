@@ -29,8 +29,9 @@ from db import execute, transaction
 import auth, invites
 from spam import check_spam
 from validation import validate_answer, validate_application_answers
-import navigation, screens, rcon, features
+import navigation, screens, rcon, features, webapp
 import settings_store
+from types import SimpleNamespace
 
 TOKEN=os.getenv('API_TOKEN','').strip()
 JOIN_NOTICE_TOPIC_ID_RAW=os.getenv('JOIN_NOTICE_TOPIC_ID','').strip()
@@ -901,6 +902,9 @@ async def callback_router(call:CallbackQuery,state:FSMContext):
     uid=call.from_user.id; chat=call.message.chat.id; bot=call.bot; raw=call.data or ''; p=raw.split(':'); ns=p[0] if p else ''
     if chat!=uid: return
     touch_user(call.from_user)
+    # Mini App mode: regular users only get the single «Открыть» menu; admins keep the bot panel.
+    if settings_store.miniapp_active() and not auth.is_admin(uid) and ns!='noop':
+        return await home(bot,chat,uid,state)
     await remove_legacy_keyboard(bot,chat,uid)
     # Legacy cancel callbacks are translated into the one stack-based Back action.
     if ns=='input' and len(p)>1 and p[1]=='cancel': ns='nav'; p=['nav','back']
@@ -1498,17 +1502,61 @@ async def join_request(req:ChatJoinRequest,bot:Bot):
             try: await bot.send_message(req.from_user.id,'Вы приняты в Lavender Park.')
             except Exception: log.exception('could not send join approval confirmation: user_id=%s',req.from_user.id)
 
-features.bind(safe_edit=safe_edit,esc=esc,strip_emoji=strip_emoji,set_input=set_input,push_screen=push_screen,log_admin_action=log_admin_action,denied=denied,delete_input=delete_input,get_session=get_session,get_text=get_text,home=home)
+
+async def apply_menu_button(bot:Bot):
+    """Show the Mini App as the bot's menu button while it is active; otherwise restore the default."""
+    from aiogram.types import MenuButtonWebApp, MenuButtonDefault, WebAppInfo
+    if settings_store.miniapp_active():
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text='Открыть',web_app=WebAppInfo(url=settings_store.miniapp_url())))
+    else:
+        await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
+
+async def on_settings_changed(bot:Bot,key:str):
+    try: await apply_menu_button(bot)
+    except Exception: log.exception('could not update the chat menu button')
+
+def bind_webapp(bot:Bot):
+    async def is_member(uid):
+        s=invites.settings()
+        if not s.get('chat_id'): return False
+        try:
+            m=await bot.get_chat_member(chat_id=int(s['chat_id']),user_id=uid)
+            return m.status in ('member','administrator','creator')
+        except Exception: return False
+    async def notify_user(uid,text):
+        try: await bot.send_message(uid,strip_emoji(text))
+        except Exception: log.warning('could not notify %s',uid)
+    async def send_item(uid,item):
+        return await features._send_by_kind(bot,uid,item.get('type','document'),item['file_id'],item)
+    webapp.bind(person_name=person_name,get_text=get_text,reviewer_for_application=reviewer_for_application,send_item=send_item,
+        is_chat_member=is_member,notify_new_application=lambda uid:notify_new_application(bot,uid),
+        user_invite_link=lambda uid,regenerate=False:user_invite_link(bot,uid,regenerate),
+        approve_application=lambda target,admin:approve_application(bot,target,admin),lock_app=lock_app,save_history=save_history,
+        log_admin_action=log_admin_action,refresh_admin_pending_notice=lambda:refresh_admin_pending_notice(bot),notify_user=notify_user,
+        send_fresh_menu=lambda uid:send_fresh_menu(bot,uid),invite_settings=invites.settings,
+        touch_user=lambda u:touch_user(SimpleNamespace(id=u['id'],username=u.get('username'),first_name=u.get('first_name'),last_name=u.get('last_name'))))
+
+features.bind(on_settings_changed=on_settings_changed,safe_edit=safe_edit,esc=esc,strip_emoji=strip_emoji,set_input=set_input,push_screen=push_screen,log_admin_action=log_admin_action,denied=denied,delete_input=delete_input,get_session=get_session,get_text=get_text,home=home)
 
 async def main():
     if not TOKEN: raise RuntimeError('Не задан API_TOKEN')
     db.init_db(); db.backup_database()
     bot=Bot(TOKEN,session=AiohttpSession(timeout=30))
+    bind_webapp(bot)
+    web_runner=None
+    try:
+        web_runner=await webapp.start_server(TOKEN,os.getenv('WEBAPP_HOST','0.0.0.0'),int(os.getenv('WEBAPP_PORT','8080')))
+    except Exception: log.exception('Mini App server failed to start; the bot continues without it')
+    try: await apply_menu_button(bot)
+    except Exception: log.exception('could not set the chat menu button')
     dp=Dispatcher(storage=MemoryStorage()); dp.include_router(router)
     log.info('Dispatcher ready: /start handler registered before FSM/text handlers; router=%s', router.name)
     try:
         await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types(),close_bot_session=False)
     finally:
+        if web_runner is not None:
+            try: await web_runner.cleanup()
+            except Exception: log.exception('Mini App server shutdown failed')
         await bot.session.close()
 
 if __name__=='__main__': asyncio.run(main())

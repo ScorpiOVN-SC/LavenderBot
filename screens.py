@@ -1,12 +1,13 @@
 """Pure-ish builders for newly unified screens. Builders return (HTML text, markup)."""
 from __future__ import annotations
 import json
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 
 
 def make_kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=str(label), callback_data=str(data)) for label, data in row]
+        [(InlineKeyboardButton(text=str(label), web_app=WebAppInfo(url=str(data)[7:])) if str(data).startswith('webapp:')
+          else InlineKeyboardButton(text=str(label), callback_data=str(data))) for label, data in row]
         for row in rows
     ])
 
@@ -50,7 +51,9 @@ async def build_rcon_settings(bot, chat_id, uid, state, payload):
 async def build_admin_menu(bot, chat_id, uid, state, payload):
     from db import execute
     import auth
+    import settings_store
     rows = [[('Начать проверку','app:review:0'),('Поиск заявок','app:search')]]
+    if settings_store.miniapp_active(): rows.insert(0,[('Открыть мини-приложение','webapp:'+settings_store.miniapp_url())])
     if auth.is_main_admin(uid):
         rows += [[('Вопросы','q:list:0'),('Тексты','txt:list:0')],
                  [('Админы','adm:list:0'),('Чёрный список','bl:list:0')],
@@ -58,12 +61,17 @@ async def build_admin_menu(bot, chat_id, uid, state, payload):
                  [('Настройка заявок','app:settings'),('Настройка RCON','rcon:menu')],
                  [('Недавние действия','ownerlog:menu')],
                  [('Сборка','cfg:tab:build'),('Видео «О сервере»','cfg:tab:video')],
-                 [('Триггеры в группе','cfg:tab:trg'),('Пометка «отмечено»','cfg:tab:mark')]]
+                 [('Триггеры в группе','cfg:tab:trg'),('Пометка «отмечено»','cfg:tab:mark')],
+                 [('Мини-приложение','cfg:tab:miniapp')]]
     return '<b>Lavender Park / Панель управления</b>', make_kb(rows)
 
 
 async def build_main_menu(bot, chat_id, uid, state, payload):
     from db import execute
+    import auth, settings_store
+    if settings_store.miniapp_active() and not auth.is_admin(uid):
+        return ('<b>Lavender Park</b>\n\nВсе функции бота теперь в мини-приложении. Нажмите «Открыть».',
+                make_kb([[('Открыть','webapp:'+settings_store.miniapp_url())]]))
     row = execute('SELECT state FROM applications WHERE user=?',(uid,),one=True)
     status = row['state'] if row else 'created'
     setting = execute('SELECT is_open FROM applications_settings LIMIT 1',one=True)

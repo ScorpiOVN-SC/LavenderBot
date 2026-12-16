@@ -259,6 +259,9 @@ async def show_tab(bot, chat, uid, state, tab: str):
         return await D.denied(bot, chat, uid, state)
     meta = S.TABS[tab]
     lines = [f'<b>{D.esc(meta["title"])}</b>', D.esc(meta['hint']), '']
+    if tab == 'miniapp':
+        state_line = 'активно' if S.miniapp_active() else ('выключено' if not S.get('miniapp.enabled') else 'включено, но не задан публичный HTTPS-адрес (WEBAPP_URL или поле ниже)')
+        lines += [f'Статус: {state_line}', f'Адрес: {D.esc(S.miniapp_url() or "не задан")}', '']
     rows = []
     for key, spec in S.FIELDS.items():
         if spec['tab'] != tab:
@@ -346,6 +349,7 @@ async def cfg_callback(bot, chat, uid, state, p: list[str]):
     if action == 'tog' and spec['kind'] == 'bool':
         new = not bool(S.get(key)); S.put(key, new, uid)
         D.log_admin_action(uid, 'изменил настройку', None, f'{key}: {"вкл" if new else "выкл"}')
+        if key.startswith('miniapp.'): await D.on_settings_changed(bot, key)
         return await show_tab(bot, chat, uid, state, spec['tab'])
     if action == 'cyc' and spec['kind'] == 'choice':
         order = list(spec['choices']); cur = S.get(key)
@@ -367,6 +371,7 @@ async def cfg_callback(bot, chat, uid, state, p: list[str]):
     if action == 'reset':
         S.reset(key)
         D.log_admin_action(uid, 'сбросил настройку', None, key)
+        if key.startswith('miniapp.'): await D.on_settings_changed(bot, key)
         return await show_field(bot, chat, uid, state, key)
 
 
@@ -474,6 +479,7 @@ async def handle_cfg_input(message: Message, state, ctx: dict):
         items = S.files(key); items.append(value); value = items
     S.put(key, value, uid)
     D.log_admin_action(uid, 'изменил настройку', None, key)
+    if key.startswith('miniapp.'): await D.on_settings_changed(bot, key)
     data = await state.get_data(); stack = list(data.get('navigation_stack') or [])
     if stack and stack[-1].get('screen') == 'input':
         stack.pop()

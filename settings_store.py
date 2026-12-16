@@ -25,6 +25,9 @@ FIELDS: dict[str, dict] = {
     'build.license_file': dict(tab='build', kind='mrpack', label='Лицензия: файл сборки (.mrpack)', default=None),
     'build.license_text': dict(tab='build', kind='text', label='Лицензия: текст сообщения', default='Сборка для лицензионной версии Minecraft (файл .mrpack).'),
     'build.license_files': dict(tab='build', kind='files', label='Лицензия: доп. вложения', default=[]),
+    # --- Мини-приложение -----------------------------------------------------
+    'miniapp.enabled': dict(tab='miniapp', kind='bool', label='Мини-приложение включено', default=False),
+    'miniapp.url':     dict(tab='miniapp', kind='url', label='Публичный HTTPS-адрес (если не задан WEBAPP_URL)', default=''),
     # --- Видео «О сервере» -------------------------------------------------
     'video.file':   dict(tab='video', kind='video', label='Видео', default=None),
     # --- Триггеры в группе -----------------------------------------------
@@ -44,6 +47,8 @@ FIELDS: dict[str, dict] = {
 }
 
 TABS: dict[str, dict] = {
+    'miniapp': dict(title='Мини-приложение', preview=None,
+                    hint='Когда включено, пользователи работают с ботом только через мини-приложение (бот показывает одну кнопку «Открыть»). Админ-панель в боте остаётся. Нужен публичный HTTPS-адрес.'),
     'build': dict(title='Сборка', preview='build:open',
                   hint='Раздел «Сборка» в главном меню. Незаполненные ссылка и вложения скрываются.'),
     'video': dict(title='Видео «О сервере»', preview='menu:server',
@@ -113,6 +118,17 @@ def get_video() -> dict | None:
         return video
     env_id = os.getenv('SERVER_VIDEO_FILE_ID', '').strip()
     return {'type': 'video', 'file_id': env_id} if env_id else None
+
+
+def miniapp_url() -> str:
+    """Public https URL of the mini app: admin setting first, WEBAPP_URL from the environment second."""
+    url = (get('miniapp.url') or os.getenv('WEBAPP_URL', '') or '').strip()
+    ok, url, _ = validate_url(url)
+    return url if ok and url.startswith('https://') else ''
+
+
+def miniapp_active() -> bool:
+    return bool(get('miniapp.enabled')) and bool(miniapp_url())
 
 
 def video_for(screen: str) -> dict | None:
