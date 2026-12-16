@@ -1,11 +1,46 @@
 'use strict';
 /* Lavender Park — Telegram Mini App. No innerHTML anywhere: all text goes through textContent. */
 const tg = window.Telegram && window.Telegram.WebApp;
-if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor('#0e0a1a'); tg.setBackgroundColor('#0e0a1a'); } catch (e) {} }
+
+/* Telegram theme parameters drive the surface/text roles; Lavender remains the brand accent. */
+function applyTelegramTheme() {
+  const root = document.documentElement;
+  const dark = !tg || tg.colorScheme !== 'light';
+  root.dataset.theme = dark ? 'dark' : 'light';
+  const p = (tg && tg.themeParams) || {};
+  const set = (name, value) => { if (typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value)) root.style.setProperty(name, value); };
+  if (p.bg_color) set('--md-background', p.bg_color);
+  if (p.secondary_bg_color) set('--md-surface-container', p.secondary_bg_color);
+  if (p.text_color) set('--md-on-surface', p.text_color);
+  if (p.hint_color) set('--md-on-surface-variant', p.hint_color);
+  if (p.section_separator_color) set('--md-outline-variant', p.section_separator_color);
+  const pageColor = p.bg_color || (dark ? '#100d18' : '#f6f1fa');
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) themeMeta.setAttribute('content', p.header_bg_color || pageColor);
+  if (tg) {
+    try {
+      tg.setHeaderColor(p.header_bg_color || pageColor);
+      tg.setBackgroundColor(pageColor);
+    } catch (e) {}
+  }
+}
+function impact(style) {
+  try { if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred(style || 'light'); } catch (e) {}
+}
+applyTelegramTheme();
+if (tg) {
+  try { tg.ready(); tg.expand(); tg.onEvent('themeChanged', applyTelegramTheme); } catch (e) {}
+}
 
 const $app = document.getElementById('app'), $tabs = document.getElementById('tabs'),
       $overlay = document.getElementById('overlay'), $toast = document.getElementById('toast');
 const NS = 'http://www.w3.org/2000/svg';
+
+/* One delegated listener keeps haptics consistent without touching screen handlers. */
+document.addEventListener('pointerdown', e => {
+  const control = e.target && e.target.closest && e.target.closest('button:not([disabled]), .choice, .card.click');
+  if (control) impact('light');
+}, { passive: true });
 
 /* ---------- tiny DOM helpers ---------- */
 function h(tag, props, ...kids) {
@@ -80,7 +115,9 @@ function openUrl(u) { try { if (tg && /^https:\/\/t\.me\//.test(u)) tg.openTeleg
 const fmtDate = s => { if (!s) return ''; const d = new Date(String(s).replace(' ', 'T') + (/[zZ+]/.test(String(s)) ? '' : 'Z')); return isNaN(d) ? String(s) : d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); };
 const STATE = { created: ['Заявка не отправлена', ''], sended: ['На рассмотрении', 'warn'], applied: ['Одобрена', 'ok'], canceled: ['Отклонена', 'bad'], canceled_final: ['Окончательный отказ', 'bad'] };
 const pill = st => h('span', { class: 'pill ' + (STATE[st] ? STATE[st][1] : '') }, STATE[st] ? STATE[st][0] : st);
-const topbar = (right) => h('div', { class: 'topbar' }, h('div', { class: 'brand' }, sprig(), 'Lavender Park'), right || null);
+const topbar = (right) => h('div', { class: 'topbar' },
+  h('div', { class: 'brand' }, h('img', { class: 'brand-mark', src: '/static/server-emblem.jpg', alt: 'Эмблема Lavender Park' }), h('span', {}, 'Lavender Park')),
+  right || null);
 const title = (t, sub) => h('div', { style: 'margin:6px 2px 16px' }, h('h1', { style: 'font-size:24px' }, t), sub ? h('p', { class: 'muted', style: 'margin-top:6px' }, sub) : null);
 const notice = (t, text, actions) => h('div', { class: 'card center' }, h('h3', { style: 'margin-bottom:8px' }, t), text ? h('p', { class: 'muted pre' }, text) : null, actions ? h('div', { class: 'row', style: 'justify-content:center;margin-top:16px' }, actions) : null);
 
@@ -130,17 +167,17 @@ async function loadMe() { ME.v = await api('me'); return ME.v; }
 
 /* ---------- user screens ---------- */
 SCREENS.home = async () => {
-  const m = await loadMe(), st = m.state, wrap = h('div');
+  const m = await loadMe(), st = m.state, wrap = h('div', { class: 'screen screen-home' });
   const cta = [];
   if (st === 'created') cta.push(m.applications_open ? h('button', { class: 'btn', onclick: () => root('apply') }, 'Подать заявку') : h('button', { class: 'btn', disabled: true }, 'Приём заявок закрыт'));
   if (st === 'applied') { cta.push(h('button', { class: 'btn', onclick: e => busy(e.target, getInvite) }, 'Получить ссылку')); cta.push(h('button', { class: 'btn ghost', onclick: () => root('build') }, 'Сборка')); }
   if (st === 'sended' || st === 'canceled' || st === 'canceled_final') cta.push(h('button', { class: 'btn', onclick: () => root('status') }, 'Статус заявки'));
   cta.push(h('button', { class: 'btn ghost', onclick: () => root('about') }, 'Узнать больше'));
   wrap.append(topbar(pill(st)),
-    h('section', { class: 'hero' }, sprig('sprig'), h('h1', {}, 'Открой Minecraft по-новому!'), h('p', { class: 'pre' }, m.welcome), h('div', { class: 'row' }, cta)));
+    h('section', { class: 'hero' }, h('h1', {}, 'Открой Minecraft по-новому!'), h('p', { class: 'pre' }, m.welcome), h('div', { class: 'row' }, cta)));
   wrap.append(h('h2', {}, 'Стань частью Lavender'));
   [['01', 'Подай заявку', 'Ответь на несколько вопросов о себе — это займёт пару минут.'], ['02', 'Дождись решения', 'Администрация рассмотрит заявку, ты получишь уведомление в Telegram.'], ['03', 'Заходи на сервер', 'После одобрения придёт ссылка для вступления и станет доступна сборка.']]
-    .forEach(([n, t, d]) => wrap.append(h('div', { class: 'card step' }, h('div', { class: 'num' }, n), h('div', {}, h('h3', {}, t), h('p', { class: 'muted small' }, d)))));
+    .forEach(([n, t, d], i) => wrap.append(h('div', { class: 'card step step-card step-card--' + (i + 1) }, h('div', { class: 'num' }, n), h('div', {}, h('h3', {}, t), h('p', { class: 'muted small' }, d)))));
   return wrap;
 };
 async function getInvite() { const r = await api('invite'); await sheet(close => [h('h3', {}, 'Ссылка для вступления'), h('p', { class: 'pre', style: 'word-break:break-all;margin-bottom:14px' }, r.link),
@@ -148,7 +185,11 @@ async function getInvite() { const r = await api('invite'); await sheet(close =>
 
 SCREENS.about = async () => {
   const [m, d] = await Promise.all([ME.v ? ME.v : loadMe(), api('server')]);
-  return h('div', {}, topbar(), title('О сервере'), h('div', { class: 'card' }, h('p', { class: 'pre' }, d.text)),
+  return h('div', { class: 'screen screen-about' }, topbar(),
+    h('section', { class: 'about-identity' },
+      h('img', { class: 'about-mark', src: '/static/server-emblem.jpg', alt: 'Эмблема Lavender Park' }),
+      h('div', {}, h('h2', {}, 'Lavender Park'), h('p', {}, 'Minecraft-сервер · своё сообщество'))),
+    title('О сервере'), h('div', { class: 'card about-copy' }, h('p', { class: 'pre' }, d.text)),
     d.has_video ? h('button', { class: 'btn block', onclick: e => busy(e.target, async () => { await api('server_video'); toast('Видео отправлено в чат с ботом'); }) }, 'Показать видео в чате') : null);
 };
 
